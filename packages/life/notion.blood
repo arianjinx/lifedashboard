@@ -1,0 +1,168 @@
+namespace life
+
+/// A database in the person's Notion that items can go to or come from.
+@derive(std.Json)
+pub struct Source {
+    pub id: str
+    pub name: str
+    /// The category of what comes from it, when it has no column that says so. Empty when it has one.
+    pub area: str = ""
+    /// The parts of an item it has no column for.
+    pub missing: Vec<str> = []
+}
+
+@derive(Copy, Eq)
+pub enum Stage { Looking, Ready, Moving, Finished }
+
+/// A move of items between the app and Notion: first a look at what would change, then the change itself.
+pub struct Move {
+    /// Whether items go to Notion, or come from it.
+    pub out: bool
+    pub stage: Stage = .Looking
+    pub fresh: u64 = 0
+    pub changed: u64 = 0
+    /// How many stay as they are, because both sides changed or they do not fit.
+    pub left: u64 = 0
+    pub names: Vec<str> = []
+    /// How many the look found.
+    pub of: u64 = 0
+}
+
+/// How many databases the list shows at once.
+pub const SOURCES_SHOWN: u64 = 8
+
+/// One request of a move. `turn` says which move it belongs to, so a cancelled one changes nothing.
+priv struct MoveStep { turn: u64, out: bool, source: str, cursor: str, apply: bool, area: str }
+
+@derive(std.Json)
+priv struct TokenBody { token: str }
+
+@derive(std.Json)
+priv struct StepBody { source: str, cursor: str, apply: bool, area: str }
+
+@derive(std.Json)
+priv struct StepPage { changed: u64, left: u64, new: u64, names: Vec<str> = [], next: str = "" }
+
+@derive(std.Json)
+priv struct SourcePage { sources: Vec<Source> }
+
+/// What a move did or would do, in items.
+pub fn Move.count(m: Move) -> u64 { m.fresh + m.changed }
+
+pub fn App.has_notion(s: App) -> bool { s.settings is .Some(now) && now.notion }
+
+/// Whether the databases are on their way.
+pub fn App.is_loading_sources(s: App) -> bool {
+    for ask in s.asks { if ask is .Sources || ask is .NewSource { return true } }
+    false
+}
+
+/// Whether a token is being checked.
+pub fn App.is_connecting(s: App) -> bool {
+    for ask in s.asks { if ask is .Token(_) { return true } }
+    false
+}
+
+/// The database that is picked.
+pub fn App.source(s: App) -> Option<Source> { if s.picked_source < s.sources.len() { .Some(s.sources[s.picked_source].clone()) } else { .None } }
+
+/// Whether the person asked for Notion's page of tokens since the last call. The app around this one opens it.
+pub fn App.take_token_page(mut s: App) -> bool {
+    let asked = s.wants_token_page
+    s.wants_token_page = false
+    asked
+}
+
+/// The address of that page.
+pub const TOKEN_PAGE: str = "https://www.notion.so/developers/tokens"
+
+/// Forgets everything about Notion that is in memory.
+pub fn App.forget_notion(mut s: App) {
+    s.token = ""
+    s.sources = []
+    s.picked_source = 0
+    s.first_source = 0
+    s.move_now = .None
+    s.notion_notice = ""
+}
+
+pub fn App.pick_source(mut s: App, n: u64) {
+    if n >= s.sources.len() { return }
+    s.picked_source = n
+    s.source_area = Area.from_wire(s.sources[n].area) ?? .Do
+    s.move_now = .None
+    s.notion_notice = ""
+}
+
+/// Looks at what a move would change.
+pub fn App.look(mut s: App, out: bool) {
+    let .Some(source) = s.source() else { return }
+    s.notion_notice = ""
+    s.move_turn += 1
+    s.move_now = .Some(Move { out })
+    s.asks.push(.Step(MoveStep { turn: s.move_turn, out, source: source.id.clone(), cursor: "", apply: false, area: s.source_area.wire() }))
+}
+
+/// Does what the look showed.
+pub fn App.carry(mut s: App) {
+    let .Some(source) = s.source() else { return }
+    let .Some(m) = s.move_now else { return }
+    if !(m.stage is .Ready) || m.count() == 0 { return }
+    let (out, of) = (m.out, m.count())
+    s.notion_notice = ""
+    s.move_turn += 1
+    s.move_now = .Some(Move { out, stage: .Moving, of })
+    s.asks.push(.Step(MoveStep { turn: s.move_turn, out, source: source.id.clone(), cursor: "", apply: true, area: s.source_area.wire() }))
+}
+
+/// Ends a move. What it already did stays.
+pub fn App.stop_move(mut s: App) {
+    if s.move_now is .Some(m) && m.stage is .Moving && !m.out { s.store.reload() }
+    s.move_turn += 1
+    s.move_now = .None
+}
+
+pub fn App.show_step(mut s: App, step: MoveStep, status: u16, body: str) {
+    let is_current = step.turn == s.move_turn
+    let page: Option<StepPage> = if status == 200 { try { .Some(std.json.decode<StepPage>(body)?) } catch { std.json.Bad { .. } => .None } } else { .None }
+    let .Some(found) = page else {
+        if step.apply && !step.out { s.store.reload() }
+        if !is_current { return }
+        s.move_now = .None
+        s.notion_notice = problem(status, body, "Notion can't be reached now. Try again when you are online.")
+        if step.apply { s.notion_notice = "${s.notion_notice} What was already moved stays, and starting again makes no copies." }
+        return
+    }
+    if !is_current { if step.apply && !step.out { s.store.reload() }; return }
+    let .Some(m) = std.mem.replace(mut s.move_now, .None) else { return }
+    m.fresh += found.new
+    m.changed += found.changed
+    m.left += found.left
+    for name in found.names { if m.names.len() < 5 { m.names.push(name.clone()) } }
+    if found.next.is_empty() {
+        m.stage = if step.apply { .Finished } else { .Ready }
+        if step.apply && !step.out { s.store.reload() }
+    } else {
+        s.asks.push(.Step(MoveStep { turn: step.turn, out: step.out, source: step.source.clone(), cursor: found.next.clone(), apply: step.apply, area: step.area.clone() }))
+    }
+    s.move_now = .Some(move m)
+}
+
+pub fn App.show_sources(mut s: App, status: u16, body: str) {
+    let otherwise = "Notion can't be reached now. Try again when you are online."
+    if status != 200 { s.notion_notice = problem(status, body, otherwise); return }
+    let page = try { std.json.decode<SourcePage>(body)? } catch { std.json.Bad { .. } => { s.notion_notice = move otherwise; return } }
+    s.sources = page.sources.clone()
+    s.first_source = 0
+    s.pick_source(0)
+}
+
+/// Puts a database that was just made first, and picks it.
+pub fn App.show_new_source(mut s: App, status: u16, body: str) {
+    let otherwise = "The database could not be made. Try again when you are online."
+    if status != 200 { s.notion_notice = problem(status, body, otherwise); return }
+    let made = try { std.json.decode<Source>(body)? } catch { std.json.Bad { .. } => { s.notion_notice = move otherwise; return } }
+    let _ = (try s.sources.insert(0, move made)).is_ok()
+    s.first_source = 0
+    s.pick_source(0)
+}

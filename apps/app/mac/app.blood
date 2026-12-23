@@ -1,0 +1,429 @@
+/// The Mac app: the shared screen in one window. All state, the tokens and the Keychain stay on this thread.
+/// The programs that start it are in `ship` and `rig`.
+namespace mac
+
+/// Room for the window buttons above the shared screen.
+priv const TITLE_BAR: f32 = 40.0
+
+priv const ACCOUNT: str = "sign-in"
+
+/// The list scrolls while a dragged card is this close to the top, or to the bar of areas at the bottom. The
+/// numbers are those of the web app's `touch.ts`.
+priv const EDGE: f32 = 72.0
+priv const DOCK: f32 = 88.0
+priv const SCROLL_STEP: f32 = 14.0
+priv const SCROLL_EVERY_NS: u64 = 16_000_000u64
+
+/// Where this run keeps things and which server it talks to.
+pub struct Config {
+    pub server: str = auth.SITE
+    pub keychain: str = "com.example.lifedashboard"
+    pub data: str
+    pub fonts: str
+    /// Set by a test run: the sign-in address is written here and no browser opens.
+    pub browser_file: str = ""
+}
+
+priv struct Session {
+    config: Config
+    client_id: str = ""
+    token_endpoint: str = ""
+    refresh_token: str = ""
+    access_token: str = ""
+    expires_at: i64 = 0i64
+    /// The request that waits for a fresh access token.
+    waiting: Option<life.Request> = .None
+    /// The request in flight, kept to send once more if the server turns its token down.
+    sent: Option<life.Request> = .None
+    retried: bool = false
+    attempt: u64 = 0u64
+    retry_at: i64 = 0i64
+    focused: bool = false
+    scrolled_at: u64 = 0u64
+    kept: str = ""
+    /// The `edition` of the lists that `list.json` holds.
+    listed: u64 = 0u64
+}
+
+priv fn seconds() -> i64 needs { std.sys.Clock } { std.time.wall_ns() / 1_000_000_000i64 }
+
+/// Local midnight today, in milliseconds since 1970.
+priv fn day_start() -> i64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    let offset = std.sys.Clock.zone_offset(now) ?? 0i64
+    let local = now.ns / 1_000_000_000i64 + offset
+    let midnight = local - local % 86_400i64 - offset
+    let then = std.time.Timestamp { ns: midnight * 1_000_000_000i64 }
+    let earlier = std.sys.Clock.zone_offset(then) ?? offset
+    (midnight + offset - earlier) * 1000i64
+}
+
+priv fn copy(r: life.Request) -> life.Request {
+    life.Request { method: r.method.clone(), path: r.path.clone(), body: r.body.clone() }
+}
+
+priv fn save_grant(s: Session, mut app: life.App) needs { ui.desktop.CredentialHost } {
+    let text = auth.encode_grant(auth.Grant { client_id: s.client_id.clone(), token_endpoint: s.token_endpoint.clone(), refresh_token: s.refresh_token.clone() })
+    try {
+        ui.desktop.CredentialHost.set(s.config.keychain, ACCOUNT, std.bytes.of_str(text).view_of())?
+    } catch {
+        e => app.store.notice = "Keychain would not save the sign-in (${std.text.show(e)}), so you will have to sign in again next time."
+    }
+}
+
+priv fn load_grant(mut s: Session, mut app: life.App) needs { ui.desktop.CredentialHost } {
+    try {
+        let bytes = ui.desktop.CredentialHost.get(s.config.keychain, ACCOUNT)?
+        if auth.grant(std.text.from_utf8_lossy(bytes.view_of())) is .Some(g) {
+            if auth.trusted(s.config.server, g.token_endpoint) {
+                s.client_id = g.client_id.clone()
+                s.token_endpoint = g.token_endpoint.clone()
+                s.refresh_token = g.refresh_token.clone()
+            }
+        }
+    } catch {
+        e => { if !(e is ui.desktop.CredentialError.NotFound) { app.store.notice = "Keychain did not give up the sign-in. Sign in again." } }
+    }
+}
+
+priv fn forget_grant(mut s: Session) needs { ui.desktop.CredentialHost, std.sys.Stdio } {
+    s.refresh_token = ""
+    s.access_token = ""
+    try { ui.desktop.CredentialHost.delete(s.config.keychain, ACCOUNT)? } catch {
+        e => {
+            if e is ui.desktop.CredentialError.NotFound { return }
+            std.sys.Stdio.eprintln("keychain delete: ${std.text.show(e)}")
+            // An empty grant signs nobody in.
+            try { ui.desktop.CredentialHost.set(s.config.keychain, ACCOUNT, std.bytes.of_str("{}").view_of())? } catch { e2 => std.sys.Stdio.eprintln("keychain clear: ${std.text.show(e2)}") }
+        }
+    }
+}
+
+priv fn take_tokens(mut s: Session, body: str) -> bool needs { std.sys.Clock } {
+    let .Some(t) = auth.tokens(body) else { return false }
+    s.access_token = t.access_token.clone()
+    s.expires_at = seconds() + t.expires_in.to_i64()
+    if !t.refresh_token.is_empty() { s.refresh_token = t.refresh_token.clone() }
+    true
+}
+
+priv fn send_api(mut s: Session, host: u64, account: str, move request: life.Request, jobs: std.sync.Channel<Job>) needs { std.sys.Clock } {
+    let job = Job.Api {
+        host
+        url: "${s.config.server}${request.path}"
+        method: request.method.clone()
+        body: request.body.clone()
+        bearer: s.access_token.clone()
+        account: account.clone()
+        day_start: day_start()
+    }
+    s.sent = .Some(move request)
+    let _ = jobs.try_send(move job)
+}
+
+priv fn send_refresh(mut s: Session, host: u64, move request: life.Request, jobs: std.sync.Channel<Job>) {
+    s.waiting = .Some(move request)
+    let _ = jobs.try_send(Job.Refresh { host, url: s.token_endpoint.clone(), form: auth.refresh_form(s.client_id, s.refresh_token) })
+}
+
+/// Settles one answer from a worker.
+priv fn take_event(mut s: Session, mut app: life.App, host: u64, move event: Event, jobs: std.sync.Channel<Job>)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, ui.desktop.CredentialHost, ui.desktop.Host } {
+    match move event {
+        .Reply { status, body } => {
+            // An answer to a request of a session that has logged out.
+            if s.sent is .None { return }
+            // Access answers a session it no longer takes with a redirect to its sign-in page.
+            let code: u16 = if status >= 300u16 && status < 400u16 { 401u16 } else { status }
+            if code == 401u16 && !s.retried && !s.refresh_token.is_empty() {
+                s.retried = true
+                if s.sent is .Some(request) { send_refresh(mut s, host, copy(request), jobs); return }
+            }
+            s.retried = false
+            s.sent = .None
+            app.reply(code, body)
+        }
+        .Refreshed { status, body } => {
+            let request = s.waiting
+            s.waiting = .None
+            if s.refresh_token.is_empty() { return }
+            if status == 200u16 && take_tokens(mut s, body) {
+                save_grant(s, mut app)
+                if move request is .Some(r) { send_api(mut s, host, app.store.account, move r, jobs) }
+                return
+            }
+            s.retried = false
+            if status == 400u16 || status == 401u16 {
+                forget_grant(mut s)
+                app.reply(401u16, "")
+            } else {
+                app.reply(0u16, "")
+            }
+        }
+        .Browser { url } => {
+            app.store.notice = "Finish signing in in your browser."
+            if s.config.browser_file.is_empty() {
+                try { ui.desktop.open_url(url)? } catch { e => app.store.notice = "The browser did not open (${std.text.show(e)}). Try Sign in again." }
+            } else {
+                try { std.sys.write_text(s.config.browser_file, url)? } catch { e => app.store.notice = "${std.text.show(e)}" }
+            }
+        }
+        .SignedIn { client_id, token_endpoint, body } => {
+            s.client_id = client_id.clone()
+            s.token_endpoint = token_endpoint.clone()
+            s.refresh_token = ""
+            if take_tokens(mut s, body) {
+                if !s.refresh_token.is_empty() { save_grant(s, mut app) }
+                app.store.notice = ""
+                app.store.retry()
+                if app.store.status is .Synced { app.store.reload() }
+            } else {
+                app.store.notice = "Signing in did not work. Try again."
+            }
+        }
+        .SignInFailed => app.store.notice = "Signing in did not work. Try again."
+    }
+}
+
+priv fn kept_path(config: Config) -> str { "${config.data}/unsent.json" }
+
+priv fn restore_unsent(config: Config, mut app: life.App) needs { std.sys.Fs } {
+    let path = kept_path(config)
+    try {
+        if !std.sys.Fs.exists(path)? { return }
+        let text = std.sys.Fs.read_text(path)?
+        if !app.restore(text) { std.sys.Fs.rename(path, "$path.unreadable")? }
+    } catch {
+        std.sys.IoError { .. } => app.store.notice = "The unsent items of the last run could not be read."
+        std.Malformed { .. } => app.store.notice = "The unsent items of the last run could not be read."
+    }
+}
+
+/// Writes the changes the server has not confirmed, whole or not at all.
+priv fn keep_unsent(mut s: Session, mut app: life.App) needs { std.sys.Fs } {
+    let text = app.kept()
+    if text == s.kept { return }
+    let path = kept_path(s.config)
+    try {
+        if text.is_empty() {
+            if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? }
+        } else {
+            std.sys.Fs.make_dir_all(s.config.data)?
+            std.sys.write_text("$path.new", text)?
+            std.sys.Fs.rename("$path.new", path)?
+        }
+        s.kept = text.clone()
+    } catch {
+        std.sys.IoError { .. } => app.store.notice = "Unsent items could not be saved on this Mac. Keep the app open until they are sent."
+    }
+}
+
+priv fn list_path(config: Config) -> str { "${config.data}/list.json" }
+
+/// Shows the list of the last run until the server answers.
+priv fn show_list(config: Config, mut app: life.App) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    try {
+        if !std.sys.Fs.exists(list_path(config))? { return }
+        let text = std.sys.Fs.read_text(list_path(config))?
+        let parts = text.split("\n")
+        if parts.len() == 2 { let _ = app.store.show_page(parts[1], parts[0] == "${day_start()}") }
+    } catch {
+        // The server still has the list.
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("list: the file could not be read")
+        std.Malformed { .. } => std.sys.Stdio.eprintln("list: the file is not text")
+    }
+}
+
+/// Saves the list for the next run, whole or not at all.
+priv fn keep_list(mut s: Session, app: life.App) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if app.store.edition == s.listed { return }
+    s.listed = app.store.edition
+    let text = app.store.page()
+    if text.is_empty() { return }
+    let path = list_path(s.config)
+    try {
+        std.sys.Fs.make_dir_all(s.config.data)?
+        std.sys.write_text("$path.new", "${day_start()}\n$text")?
+        std.sys.Fs.rename("$path.new", path)?
+    } catch { e => std.sys.Stdio.eprintln("list: ${std.text.show(e)}") }
+}
+
+/// Ends the session on this Mac: the Keychain entry and every file with the person's words go.
+priv fn log_out(mut s: Session, mut app: life.App, wanted: std.sync.Atomic<u64>) needs { ui.desktop.CredentialHost, std.sys.Fs, std.sys.Stdio } {
+    forget_grant(mut s)
+    s.client_id = ""
+    s.token_endpoint = ""
+    s.waiting = .None
+    s.sent = .None
+    s.retried = false
+    s.attempt += 1
+    wanted.store(s.attempt, .SeqCst)
+    s.kept = ""
+    for path in [kept_path(s.config), "${kept_path(s.config)}.new", "${kept_path(s.config)}.unreadable", list_path(s.config), "${list_path(s.config)}.new"] {
+        try { if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? } } catch {
+            std.sys.IoError { .. } => app.store.notice = "Logged out, but $path could not be deleted. Delete it in Finder."
+        }
+    }
+}
+
+/// How far the list should scroll down now for a pointer held at `y` in a window `height` high. 0 away from the edges.
+/// `dock` is the height of the bar at the bottom.
+priv fn edge_pull(y: f32, height: f32, dock: f32) -> f32 {
+    let above = TITLE_BAR + EDGE - y
+    if above > 0.0 { return 0.0 - SCROLL_STEP * std.num.min(above / EDGE, 1.0) }
+    let below = y - (height - dock - EDGE)
+    // Deeper than the edge is the bar itself, which takes the drop.
+    if below > 0.0 && (dock == 0.0 || below <= EDGE) { SCROLL_STEP * std.num.min(below / EDGE, 1.0) } else { 0.0 }
+}
+
+priv fn run_app(move config: Config, jobs: std.sync.Channel<Job>, sign_ins: std.sync.Channel<SignIn>, done: std.sync.Channel<Event>, wanted: std.sync.Atomic<u64>) -> u8
+    needs { ui.WindowHost, ui.desktop.CredentialHost, ui.desktop.Host, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, WakeSys, WindowSys } {
+    let r = ui.app.Runner.open<ui.app.Main, life.Msg>()
+    defer r.close()
+    r.font(16u8, "${config.fonts}/icons.ttf")
+    r.font(17u8, "${config.fonts}/title.ttf")
+    r.font(18u8, "${config.fonts}/text.ttf")
+    r.font(19u8, "${config.fonts}/strong.ttf")
+    r.font(20u8, "${config.fonts}/code.ttf")
+
+    let device = try { auth.url_text(std.sys.Random.bytes(12u64)?.view_of()) } catch { std.os.Errno { .. } => return 1u8 }
+    let app = life.App.open("mac-${device.replace("_", "-")}")
+    app.native_menu = true
+    app.native_notes = true
+    let desk = Desktop {}
+    let s = Session { config: move config }
+    load_grant(mut s, mut app)
+    if !s.refresh_token.is_empty() { show_list(s.config, mut app) }
+    restore_unsent(s.config, mut app)
+    s.kept = app.kept()
+    r.wake_now()
+
+    let more = true
+    while more {
+        let drawn = !(app.store.status is .SignedOut)
+        let notes = desk.notes.clone()
+        more = r.next(
+            mut app,
+            |_a, mut sh| {
+                sh.window_with(ui.app.MAIN, "Life Dashboard", ui.app.WindowSpec {
+                    kind: .Standard { initial_size: ui.app.Size.new(1200.0, 820.0), min: .Some(ui.app.Size.new(400.0, 560.0)) }
+                })
+            },
+            |_w, a, mut v| screen.draw_inset(a, mut v, TITLE_BAR),
+            |mut a, move msg, mut cmds| {
+                let _ = sync_notes(notes, mut a)
+                a.still = WindowSys.keyed() != 0u64
+                screen.on(mut a, move msg, mut cmds)
+            },
+        )
+        let typed = sync_notes(desk.notes, mut app)
+        if r.open_count() == 0u64 { break }
+        let host = r.window_handle(ui.app.MAIN)
+        let changed = typed
+        loop {
+            let .Ok(event) = done.try_recv() else { break }
+            take_event(mut s, mut app, host, move event, jobs)
+            changed = true
+        }
+        let (focused, height) = if r.window(ui.app.MAIN) is .Some(info) { (info.focused, info.h) } else { (false, 0.0f32) }
+        if focused && !s.focused {
+            app.store.retry()
+            if app.store.status is .Synced { app.store.reload() }
+            changed = true
+        }
+        s.focused = focused
+        if app.store.status is .Offline {
+            let now = seconds()
+            if s.retry_at == 0i64 { s.retry_at = now + 5i64 }
+            if now >= s.retry_at {
+                s.retry_at = 0i64
+                app.store.retry()
+                changed = true
+            }
+        } else {
+            s.retry_at = 0i64
+        }
+        if app.take_log_out() {
+            log_out(mut s, mut app, wanted)
+            changed = true
+        }
+        if app.take_sign_in() {
+            s.attempt += 1
+            wanted.store(s.attempt, .SeqCst)
+            let _ = sign_ins.try_send(SignIn { host, server: s.config.server.clone(), attempt: s.attempt })
+        }
+        if app.take_token_page() {
+            try { ui.desktop.open_url(life.TOKEN_PAGE)? } catch { e => app.notion_notice = "The browser did not open (${std.text.show(e)}). Open ${life.TOKEN_PAGE} yourself." }
+            changed = true
+        }
+        if app.next_request() is .Some(request) {
+            if s.refresh_token.is_empty() && s.access_token.is_empty() {
+                app.reply(401u16, "")
+            } else if !s.refresh_token.is_empty() && seconds() + 30i64 >= s.expires_at {
+                send_refresh(mut s, host, move request, jobs)
+            } else {
+                send_api(mut s, host, app.store.account, move request, jobs)
+            }
+            changed = true
+        }
+        let pulling = false
+        let held: Option<(f32, f32, f32)> = if app.drag is .Some(d) { .Some((d.x, d.y, DOCK)) } else if app.band is .Some(b) { .Some((b.x, b.y, 0.0)) } else { .None }
+        if held is .Some((x, y, dock)) {
+            let pull = edge_pull(y, height, dock)
+            if pull != 0.0 {
+                pulling = true
+                let now = std.sys.Clock.now()
+                if now - s.scrolled_at >= SCROLL_EVERY_NS {
+                    s.scrolled_at = now
+                    scroll_under(host, x, y, pull)
+                }
+            }
+        }
+        keep_unsent(mut s, mut app)
+        keep_list(mut s, app)
+        let (sleep, redraw) = desktop_turn(mut desk, mut app, mut r, s.config.fonts, drawn)
+        keep_unsent(mut s, mut app)
+        let wait: u64 = if pulling { 16u64 } else if app.store.status is .Offline { 1_000u64 } else { 60_000u64 }
+        r.set_idle_wait_ms(std.num.min(wait, sleep))
+        if changed || redraw {
+            r.invalidate(ui.app.MAIN)
+            r.wake_now()
+        }
+    }
+    wanted.store(0u64, .SeqCst)
+    keep_unsent(mut s, mut app)
+    0u8
+}
+
+pub fn start(move config: Config) -> u8
+    needs { ui.WindowHost, ui.desktop.CredentialHost, ui.desktop.Host, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, http.Client, std.sys.Net, std.sys.Poll, WakeSys, WindowSys, std.tasks.Tasks } {
+    let jobs = std.sync.Channel<Job>.new(0)
+    let sign_ins = std.sync.Channel<SignIn>.new(0)
+    let done = std.sync.Channel<Event>.new(0)
+    let wanted = std.sync.Atomic.new(0u64)
+    let code: u8 = 0
+    scope {
+        let api = fork { api_worker(jobs, done) }
+        let browser = fork { sign_in_worker(sign_ins, done, wanted) }
+        code = run_app(move config, jobs, sign_ins, done, wanted)
+        std.sync.Channel.close(jobs)
+        std.sync.Channel.close(sign_ins)
+        std.tasks.Task.join_ok(move api)
+        std.tasks.Task.join_ok(move browser)
+    }
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move sign_ins)
+    std.sync.Channel.release(move done)
+    code
+}
+
+priv fn folder_of(path: str) -> str {
+    try { std.path.parent(path)? } catch { std.NotFound { .. } => "." }
+}
+
+pub fn bundle_config() -> Config needs { std.sys.Env, std.sys.Process } {
+    // Without its own path the app still runs, in the system font.
+    let exe = std.sys.Process.self_path() ?? "."
+    let home = std.sys.Env.var("HOME") ?? "."
+    Config { data: "$home/Library/Application Support/Life Dashboard", fonts: "${folder_of(folder_of(exe))}/Resources/fonts" }
+}

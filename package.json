@@ -1,0 +1,54 @@
+{
+  "name": "lifedashboard",
+  "private": true,
+  "description": "To-do and journal app for the web and macOS, an experiment in building a real app with the Blood language.",
+  "license": "MIT",
+  "workspaces": {
+    "packages": [
+      "apps/app"
+    ],
+    "catalog": {
+      "@types/bun": "1.5.0",
+      "typescript": "7.1.2"
+    }
+  },
+  "type": "module",
+  "scripts": {
+    "prepare": "git config core.hooksPath .githooks || true",
+    "check": "scripts/verify.sh",
+    "dev": "bun apps/app/build.ts && bun apps/app/dev.ts",
+    "build": "bun apps/app/build.ts",
+    "test": "blood test life && blood test screen && blood test auth && bun --filter '*' test",
+    "typecheck": "tsc && bun --filter '*' typecheck",
+    "lint": "ultracite check",
+    "lint:fix": "ultracite fix",
+    "format": "ultracite fix",
+    "install:app": "scripts/mac.sh install",
+    "deploy": "bun scripts/deploy.ts",
+    "start": "bun run dev",
+    "gate": "scripts/verify.sh",
+    "supply": "osv-scanner scan source -L bun.lock"
+  },
+  "dependencies": {
+    "@alchemy.run/cloudflare": "2.0.0-beta.88",
+    "@effect/platform-bun": "4.2.0",
+    "@effect/platform-node": "4.2.0",
+    "alchemy": "2.0.0-beta.88",
+    "effect": "4.2.0"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "5.20261217.1",
+    "@interfere/landmines": "0.4.0",
+    "@types/bun": "catalog:",
+    "oxfmt": "0.82.0",
+    "oxlint": "1.99.0",
+    "oxlint-tsgolint": "7.1.2000",
+    "typescript": "catalog:",
+    "ultracite": "8.4.1"
+  },
+  "overrides": {
+    "@effect/platform-node-shared": "4.2.0"
+  },
+  "packageManager": "bun@1.5.0",
+  "trustedDependencies": []
+}

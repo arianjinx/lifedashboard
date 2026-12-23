@@ -1,0 +1,314 @@
+/// The parts of a Mac window the shared screen leaves to the app around it: the right button, menus, a text
+/// view for notes, the caret, the clipboard and what is out of sight. `desktop.m` holds the AppKit side.
+namespace mac
+
+pub extern service WindowSys {
+    fn start(host: u64, font: [u8]) -> u64 = "life_mac_start"
+    fn right() -> u64 = "life_mac_right"
+    fn input_age_ms() -> u64 = "life_mac_input_age_ms"
+    fn keyed() -> u64 = "life_mac_keyed"
+    fn button_up() -> u64 = "life_mac_button_up"
+    fn menu(spec: [u8], x: u64, y: u64) -> u64 = "life_mac_menu"
+    fn notes_place(text: [u8], x: i64, y: i64, w: i64, h: i64, clip_x: i64, clip_y: i64, clip_w: i64, clip_h: i64) = "life_mac_notes_place"
+    fn notes_hint(words: [u8]) = "life_mac_notes_hint"
+    fn notes_close() = "life_mac_notes_close"
+    fn notes_focus() = "life_mac_notes_focus"
+    fn notes_take() -> u64 = "life_mac_notes_take"
+    fn notes_text(mut out: [u8]) -> u64 = "life_mac_notes_text"
+}
+
+priv const BLINK_MS: u64 = 530u64
+priv const IDLE_MS: u64 = 60_000u64
+/// The notes slot moves while a dialog rises and while it scrolls, and only the last drawn frame says where it is.
+priv const FOLLOW_MS: u64 = 16u64
+priv const SETTLED_MS: u64 = 250u64
+priv const MOVING_NS: u64 = 500_000_000u64
+/// A release that is on its way reaches the app well within this.
+priv const LOST_NS: u64 = 200_000_000u64
+priv const HELD_MS: u64 = 100u64
+
+priv const ESCAPE: u64 = 1u64
+priv const SAVE: u64 = 2u64
+priv const TAB: u64 = 4u64
+priv const HAS_KEYBOARD: u64 = 8u64
+priv const BACKTAB: u64 = 16u64
+
+priv const RIGHT_BUTTON: u64 = 0x10000u64
+priv const COMMAND: u64 = 1u64
+priv const SHIFT: u64 = 2u64
+priv const TAB_KEY: i64 = 9i64
+
+/// What the window has been given so far.
+struct Desktop {
+    /// The item whose notes the text view holds. `.None` when there is no text view.
+    notes: Option<str> = .None
+    /// Whether the text view had the keyboard in the last turn.
+    held: bool = false
+    homed: bool = false
+    menu_shown: bool = false
+    /// A right-click on a text field, waiting for the field to have the keyboard before its menu opens.
+    field: Option<(u64, u64)> = .None
+    focus: ui.Id = ui.Id.none()
+    /// Where the text view is, and when it last moved.
+    placed: str = ""
+    moved_at: u64 = 0u64
+    /// Since when something has been held down with the left button up. 0 when nothing is.
+    loose_at: u64 = 0u64
+}
+
+/// What the drawn window says, read while its slot is out of the runner.
+priv struct Seen {
+    focus: ui.Id = ui.Id.none()
+    /// The field whose words are still composed.
+    composing: u64 = 0
+    /// Whether Blood takes the left button to be down on something.
+    pressed: bool = false
+    /// The text field under a right press.
+    field: Option<ui.Id> = .None
+    slot: Option<ui.Rect> = .None
+    clip: ui.Rect = ui.Rect.zero()
+    far: f32 = 0.0
+    /// Whether the selection changed under the rectangle that selects cards.
+    swept: bool = false
+}
+
+priv fn sixteenths(v: f32) -> u64 { std.f32.round(std.num.max(v, 0.0) * 16.0).to_u64() }
+priv fn signed(v: f32) -> i64 { std.f32.round(v * 16.0).to_i64() }
+
+priv fn item_of(e: life.Editor) -> str {
+    match e.purpose {
+        .Dump => "dump"
+        .Found(n) => "found $n"
+        .Item => match e.id { .Some(id) => id.clone(), .None => "" }
+    }
+}
+
+priv fn notes_text() -> str needs { WindowSys } {
+    provide { std.mem.Arena } {
+        let none: [u8] = std.slice.new<u8>(0u64, 0u8)
+        let len = WindowSys.notes_text(mut none)
+        let out: [u8] = std.slice.new<u8>(len, 0u8)
+        let _ = WindowSys.notes_text(mut out)
+        std.text.from_utf8_lossy(out)
+    }
+}
+
+/// Hands the app what the text view holds. Called before each message, so no later click can save older words.
+/// Returns whether the words changed, which the screen then has to draw.
+fn sync_notes(notes: Option<str>, mut app: life.App) -> bool needs { WindowSys } {
+    let .Some(item) = notes else { return false }
+    let .Some(e) = app.editor else { return false }
+    if item_of(e) != item { return false }
+    let text = notes_text()
+    if text == e.notes { return false }
+    let _ = app.apply(.Notes(text))
+    true
+}
+
+priv fn hint_of(e: life.Editor) -> str {
+    let words = ""
+    for line in screen.notes_hint(e) { words = if words.is_empty() { line.clone() } else { "$words\n$line" } }
+    words
+}
+
+priv fn look(mut r: ui.app.Runner<ui.app.Main, life.Msg>, mut app: life.App, right: Option<(u64, u64)>, last: ui.Id, height: f32) -> Seen {
+    let seen = Seen {}
+    let .Some(ix) = r.find_slot(ui.app.MAIN) else { return seen }
+    let leased = r.take_slot(ix)
+    if move leased is .Some(lw) {
+        defer r.restore_slot(ix, move lw)
+        seen.focus = lw.session.scene.focused()
+        seen.composing = screen.composed_in(lw.session.scene)
+        seen.pressed = !lw.session.scene.pressed().is_none()
+        seen.swept = screen.sweep_cards(lw.session.scene, mut app)
+        if right is .Some((x, y)) && lw.session.scene.pick(.Control, x.to_f32() / 16.0, y.to_f32() / 16.0) is .Some(p) {
+            let hit = ui.Id { bits: p.target.owner.key }
+            if screen.is_field(hit) { seen.field = .Some(hit) }
+        }
+        if lw.session.scene.surface(screen.NOTES_SLOT) is .Some(place) {
+            seen.slot = .Some(place.rect)
+            if place.visible { seen.clip = place.clip }
+        }
+        if seen.focus != last { seen.far = screen.out_of_sight(lw.session.scene, TITLE_BAR, height) }
+    }
+    seen
+}
+
+priv fn line(on: bool, apart: bool, group: str, name: str) -> str {
+    "${(if on { 1u64 } else { 0u64 }) + (if apart { 2u64 } else { 0u64 })}\t$group\t$name\n"
+}
+
+/// Shows a menu until it closes. Returns the number of the chosen line.
+priv fn choose(spec: str, x: u64, y: u64) -> Option<u64> needs { WindowSys } {
+    let n = WindowSys.menu(std.bytes.of_str(spec).view_of(), x, y)
+    if n == 0u64 { .None } else { .Some(n - 1u64) }
+}
+
+priv fn post(host: u64, kind: u32, mods: u64, a: i64, b: i64) needs { WakeSys } {
+    let _ = WakeSys.post_event(host, kind.to_u64(), mods, a, b)
+}
+
+/// Cut, Copy, Paste and Select All reach a field as the keys that do the same.
+priv fn field_menu(host: u64, x: u64, y: u64) needs { WindowSys, WakeSys } {
+    let spec = "${line(false, false, "", "Cut")}${line(false, false, "", "Copy")}${line(false, false, "", "Paste")}${line(false, true, "", "Select All")}"
+    let .Some(n) = choose(spec, x, y) else { return }
+    let keys: [i64; 4] = [120i64, 99i64, 118i64, 97i64]
+    if n < 4u64 { post(host, ui.engine.EV_KEY, COMMAND, keys[n], 0i64) }
+}
+
+priv fn context_menu(mut d: Desktop, app: life.App, host: u64) needs { WindowSys, WakeSys } {
+    let .Some(c) = app.context else { d.menu_shown = false; return }
+    if d.menu_shown { return }
+    d.menu_shown = true
+    let spec = ""
+    for choice in app.choices(c.spot) { spec = "$spec${line(choice.on, choice.apart, choice.group, choice.name)}" }
+    let answer: u32 = match choose(spec, sixteenths(c.x), sixteenths(c.y)) {
+        .Some(n) => n.to_u32()
+        .None => screen.MENU_CLOSED
+    }
+    post(host, ui.engine.EV_HOTKEY, 0u64, answer.to_i64(), 0i64)
+}
+
+/// A release can be lost, for one to a menu that opened during the press. A card then stays in the air and the
+/// list follows the pointer. Cancels what is held once the button has been up for a while. Returns whether it did.
+priv fn drop_lost_press(mut d: Desktop, held: bool, focused: bool, host: u64) -> bool needs { std.sys.Clock, WindowSys, WakeSys } {
+    if !held || WindowSys.button_up() == 0u64 { d.loose_at = 0u64; return false }
+    let now = std.sys.Clock.now()
+    if d.loose_at == 0u64 { d.loose_at = now }
+    if now - d.loose_at < LOST_NS { return false }
+    d.loose_at = 0u64
+    // Blood cancels a press when the window loses the keyboard, so say that, and that it has it again.
+    post(host, ui.engine.EV_BLUR, 0u64, 0i64, 0i64)
+    if focused { post(host, ui.engine.EV_FOCUS, 0u64, 0i64, 0i64) }
+    true
+}
+
+/// Brings the window up to what the app now says. `drawn` is whether the list was on screen for this turn.
+/// Returns how long the app may sleep before the caret turns, and whether it has to draw again.
+fn desktop_turn(mut d: Desktop, mut app: life.App, mut r: ui.app.Runner<ui.app.Main, life.Msg>, fonts: str, drawn: bool) -> (u64, bool)
+    needs { ui.WindowHost, std.sys.Clock, WindowSys, WakeSys } {
+    let .Some(info) = r.window(ui.app.MAIN) else { return (IDLE_MS, false) }
+    let host = r.window_handle(ui.app.MAIN)
+    let _ = WindowSys.start(host, std.bytes.of_str("$fonts/text.ttf").view_of())
+    let changed = false
+    if app.width != info.w { app.width = info.w; changed = true }
+
+    if d.field is .Some((x, y)) {
+        d.field = .None
+        field_menu(host, x, y)
+    }
+    let pressed = WindowSys.right()
+    let right: Option<(u64, u64)> = if pressed == 0u64 { .None } else { .Some(((pressed >> 32u64) - 1u64, pressed & 0xffffffffu64)) }
+    let seen = look(mut r, mut app, right, d.focus, info.h)
+    if seen.swept { changed = true }
+    if right is .Some((x, y)) {
+        let (px, py) = (x.to_i64(), y.to_i64())
+        if seen.field is .Some(field) {
+            // A click gives the field the keyboard. The one that has it keeps its caret and selection.
+            if field != seen.focus {
+                post(host, ui.engine.EV_DOWN, 0u64, px, py)
+                post(host, ui.engine.EV_UP, 0u64, px, py)
+            }
+            d.field = .Some((x, y))
+            changed = true
+        } else {
+            post(host, ui.engine.EV_DOWN, RIGHT_BUTTON, px, py)
+            post(host, ui.engine.EV_UP, RIGHT_BUTTON, px, py)
+        }
+    }
+
+    if app.store.status is .SignedOut {
+        d.homed = false
+    } else if drawn && !d.homed {
+        d.homed = true
+        if app.editor is .None && !app.help && !app.leaving {
+            let _ = r.send(mut app, ui.app.MAIN, .Home, |mut a, move msg, mut cmds| screen.on(mut a, move msg, mut cmds))
+            changed = true
+        }
+    }
+
+    let said = WindowSys.notes_take()
+    let wanted: Option<str> = match app.editor { .Some(e) => if app.help || app.leaving { .None } else { .Some(item_of(e)) }, .None => .None }
+    if d.notes is .Some(held) && !(wanted is .Some(item) && item == held) {
+        WindowSys.notes_close()
+        d.notes = .None
+        d.placed = ""
+    }
+    let held = d.notes is .Some(_) && said & HAS_KEYBOARD != 0u64
+    if held && !d.held && seen.focus != screen.notes_field() {
+        // Blood's keyboard follows to the box, so no other field looks as if it had it.
+        let _ = r.send(mut app, ui.app.MAIN, .Forget(0u64), |_a, move _msg, mut cmds| cmds.focus(screen.notes_field()))
+        changed = true
+    }
+    d.held = held
+    if app.notes_held != held { app.notes_held = held; changed = true }
+    let following: u64 = IDLE_MS
+    if wanted is .Some(item) && app.editor is .Some(e) {
+        let now = std.sys.Clock.now()
+        let placed = item.clone()
+        if seen.slot is .Some(at) {
+            let c = seen.clip
+            WindowSys.notes_place(std.bytes.of_str(e.notes).view_of(), signed(at.x), signed(at.y), signed(at.w), signed(at.h), signed(c.x), signed(c.y), signed(c.w), signed(c.h))
+            WindowSys.notes_hint(std.bytes.of_str(hint_of(e)).view_of())
+            placed = "$item|${at.x}|${at.y}|${at.w}|${at.h}|${c.y}|${c.h}"
+            d.notes = .Some(item.clone())
+            if app.notes_focus {
+                WindowSys.notes_focus()
+                app.notes_focus = false
+                changed = true
+            }
+        }
+        if placed != d.placed {
+            d.placed = placed.clone()
+            d.moved_at = now
+            changed = true
+        }
+        // Input elsewhere on the Mac moves nothing here.
+        let moving = now - d.moved_at < MOVING_NS || (info.focused && WindowSys.input_age_ms() < 500u64)
+        following = if moving { FOLLOW_MS } else { SETTLED_MS }
+    }
+    if said & (ESCAPE | SAVE) != 0u64 {
+        let msg: life.Msg = if said & SAVE != 0u64 { .Save } else { .CloseEditor }
+        let _ = r.send(mut app, ui.app.MAIN, move msg, |mut a, move msg, mut cmds| screen.on(mut a, move msg, mut cmds))
+        changed = true
+    }
+    if said & (TAB | BACKTAB) != 0u64 { post(host, ui.engine.EV_KEY, if said & BACKTAB != 0u64 { SHIFT } else { 0u64 }, TAB_KEY, 0i64) }
+
+    if !app.copy.is_empty() {
+        let text = app.copy.clone()
+        let _ = r.with_window(ui.app.MAIN, |mut w| { let _ = w.clipboard_write(text) })
+        app.copy = ""
+    }
+
+    if seen.focus != d.focus {
+        if d.notes is .Some(_) && seen.focus == screen.notes_field() && !held {
+            WindowSys.notes_focus()
+            changed = true
+        }
+        d.focus = seen.focus
+        if seen.far != 0.0 {
+            post(host, ui.engine.EV_MOVE, 0u64, 16i64, sixteenths(info.h / 2.0).to_i64())
+            scroll_under(host, 1.0, info.h / 2.0, seen.far)
+        }
+    }
+
+    let elsewhere = !info.focused || said & HAS_KEYBOARD != 0u64
+    let blinks = !elsewhere && screen.is_field(seen.focus)
+    let age = if blinks { WindowSys.input_age_ms() } else { 0u64 }
+    let dark = elsewhere || (age / BLINK_MS) % 2u64 == 1u64
+    if app.caret_off != dark { app.caret_off = dark; changed = true }
+    if app.composing != seen.composing { app.composing = seen.composing; changed = true }
+
+    context_menu(mut d, app, host)
+    let held = seen.pressed || app.drag is .Some(_) || app.band is .Some(_)
+    if drop_lost_press(mut d, held, info.focused, host) {
+        // Blood says nothing when what was held has left the list, so the app lets go of it itself.
+        if app.drag is .Some(_) { let _ = app.apply(.DropBack) }
+        if app.band is .Some(_) { let _ = app.apply(.EndSweep) }
+        changed = true
+    }
+    let turn = if blinks { BLINK_MS - age % BLINK_MS } else { IDLE_MS }
+    let waiting = std.num.min(turn, if held { HELD_MS } else { IDLE_MS })
+    let sleep = if d.field is .Some(_) { 1u64 } else { std.num.min(waiting, following) }
+    (sleep, changed)
+}

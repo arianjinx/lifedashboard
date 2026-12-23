@@ -1,0 +1,9 @@
+{
+  "extends": "../../../tsconfig.base.json",
+  "compilerOptions": {
+    "moduleDetection": "force",
+    "lib": ["ESNext", "DOM"],
+    "types": []
+  },
+  "include": ["*.ts"]
+}

@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+  <meta charset="utf-8" />
+  <meta
+    name="viewport"
+    content="width=device-width,initial-scale=1,viewport-fit=cover,interactive-widget=resizes-content"
+  />
+  <meta name="theme-color" content="#121315" />
+  <meta name="robots" content="noindex" />
+  <title>Life Dashboard</title>
+  <link rel="icon" href="/icon.svg" type="image/svg+xml" />
+  <link rel="apple-touch-icon" href="/icon-180.png" />
+  <link rel="manifest" href="/site.webmanifest" crossorigin="use-credentials" />
+  <link rel="preload" href="/fonts/text.woff2" as="font" crossorigin />
+  <link rel="preload" href="/fonts/strong.woff2" as="font" crossorigin />
+  <link rel="preload" href="/fonts/title.woff2" as="font" crossorigin />
+  <link rel="preload" href="/fonts/icons.woff2" as="font" crossorigin />
+  <link rel="stylesheet" href="/style.css" />
+  <div id="status" role="status"></div>
+  <div
+    id="surface"
+    role="application"
+    aria-label="Life Dashboard"
+    data-capture-scroll="true"
+  >
+    <canvas id="back" aria-hidden="true"></canvas>
+    <canvas id="labels" aria-hidden="true"></canvas>
+    <div id="access"></div>
+  </div>
+  <div id="edge"></div>
+  <p id="error" role="alert" hidden></p>
+  <script type="module" src="/main.js"></script>
+</html>

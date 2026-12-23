@@ -1,0 +1,164 @@
+/// The parts of the Mac sign-in that need no window and no network: OAuth with PKCE against Cloudflare Access.
+namespace auth
+
+/// The only server a shipped build talks to.
+pub const SITE: str = "https://life.example.com"
+
+const ISSUER: str = "https://example.cloudflareaccess.com"
+
+/// What the server's OAuth metadata names.
+@derive(std.Json)
+pub struct Endpoints {
+    pub authorization_endpoint: str
+    pub token_endpoint: str
+    pub registration_endpoint: str
+}
+
+@derive(std.Json)
+priv struct Registration {
+    client_name: str
+    redirect_uris: Vec<str>
+    grant_types: Vec<str>
+    response_types: Vec<str>
+    token_endpoint_auth_method: str
+}
+
+@derive(std.Json)
+priv struct Registered { client_id: str }
+
+/// A token reply. `refresh_token` is empty when the server keeps the old one.
+@derive(std.Json)
+pub struct Tokens {
+    pub access_token: str
+    pub expires_in: u64
+    pub refresh_token: str = ""
+}
+
+/// What the Keychain holds between runs.
+@derive(std.Json)
+pub struct Grant {
+    pub client_id: str
+    pub token_endpoint: str
+    pub refresh_token: str
+}
+
+/// Whether a secret may be sent to `url` when the app's server is `server`.
+pub fn trusted(server: str, url: str) -> bool {
+    if url.starts_with("$server/") { return true }
+    server == SITE && url.starts_with("$ISSUER/")
+}
+
+pub fn endpoints(server: str, body: str) -> Option<Endpoints> {
+    let found = try { std.json.decode<Endpoints>(body)? } catch { std.json.Bad { .. } => return .None }
+    if !trusted(server, found.authorization_endpoint) { return .None }
+    if !trusted(server, found.token_endpoint) { return .None }
+    if !trusted(server, found.registration_endpoint) { return .None }
+    .Some(move found)
+}
+
+pub fn registration(redirect: str) -> str {
+    std.json.encode<Registration>(Registration {
+        client_name: "Life Dashboard for Mac"
+        redirect_uris: [redirect.clone()]
+        grant_types: ["authorization_code", "refresh_token"]
+        response_types: ["code"]
+        token_endpoint_auth_method: "none"
+    })
+}
+
+pub fn client_id(body: str) -> Option<str> {
+    let found = try { std.json.decode<Registered>(body)? } catch { std.json.Bad { .. } => return .None }
+    if found.client_id.is_empty() { .None } else { .Some(found.client_id.clone()) }
+}
+
+pub fn tokens(body: str) -> Option<Tokens> {
+    let found = try { std.json.decode<Tokens>(body)? } catch { std.json.Bad { .. } => return .None }
+    if found.access_token.is_empty() { .None } else { .Some(move found) }
+}
+
+pub fn grant(text: str) -> Option<Grant> {
+    let found = try { std.json.decode<Grant>(text)? } catch { std.json.Bad { .. } => return .None }
+    if found.refresh_token.is_empty() || found.client_id.is_empty() { .None } else { .Some(move found) }
+}
+
+pub fn encode_grant(g: Grant) -> str { std.json.encode<Grant>(g) }
+
+/// Base64url without padding, as PKCE and `state` want it.
+pub fn url_text(bytes: [u8]) -> str { std.enc.base64_str(bytes, .UrlNoPad) }
+
+/// The S256 challenge for `verifier`.
+pub fn challenge(verifier: str) -> str {
+    let digest = std.crypto.sha256(verifier)
+    url_text(digest)
+}
+
+priv fn push_field(mut out: str, name: str, value: str) {
+    if !out.is_empty() { out.push("&") }
+    out.push(name)
+    out.push("=")
+    std.enc.push_percent(mut out, value, .Component)
+}
+
+pub fn authorize_url(endpoint: str, client: str, redirect: str, state: str, verifier: str) -> str {
+    let query = ""
+    push_field(mut query, "response_type", "code")
+    push_field(mut query, "client_id", client)
+    push_field(mut query, "redirect_uri", redirect)
+    push_field(mut query, "state", state)
+    push_field(mut query, "code_challenge", challenge(verifier))
+    push_field(mut query, "code_challenge_method", "S256")
+    push_field(mut query, "resource", SITE)
+    "$endpoint?$query"
+}
+
+pub fn exchange_form(client: str, redirect: str, code: str, verifier: str) -> str {
+    let form = ""
+    push_field(mut form, "grant_type", "authorization_code")
+    push_field(mut form, "client_id", client)
+    push_field(mut form, "redirect_uri", redirect)
+    push_field(mut form, "code", code)
+    push_field(mut form, "code_verifier", verifier)
+    push_field(mut form, "resource", SITE)
+    form
+}
+
+pub fn refresh_form(client: str, refresh_token: str) -> str {
+    let form = ""
+    push_field(mut form, "grant_type", "refresh_token")
+    push_field(mut form, "client_id", client)
+    push_field(mut form, "refresh_token", refresh_token)
+    push_field(mut form, "resource", SITE)
+    form
+}
+
+/// What a request to the loopback listener turned out to be.
+pub enum Callback {
+    Code(str)
+    /// The person, or the server, said no.
+    Denied
+    /// Not the answer to this sign-in: another path, or a `state` that does not match.
+    Stranger
+}
+
+/// Reads the first line of the request, such as `GET /callback?code=a&state=b HTTP/1.1`.
+pub fn callback(line: str, state: str) -> Callback {
+    let parts = line.split(" ")
+    if parts.len() < 2 || parts[0] != "GET" { return .Stranger }
+    let target = parts[1].split("?")
+    if target.len() != 2 || target[0] != "/callback" { return .Stranger }
+    let code = ""
+    let seen = ""
+    let denied = false
+    for pair in target[1].split("&") {
+        let kv = pair.split("=")
+        if kv.len() != 2 { continue }
+        let value = ""
+        try { std.enc.push_percent_decode_form(mut value, kv[1])? } catch { std.Malformed { .. } => return .Stranger }
+        if kv[0] == "code" { code = value.clone() }
+        if kv[0] == "state" { seen = value.clone() }
+        if kv[0] == "error" { denied = true }
+    }
+    if state.is_empty() || seen != state { return .Stranger }
+    if denied || code.is_empty() { return .Denied }
+    .Code(move code)
+}

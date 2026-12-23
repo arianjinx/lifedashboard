@@ -1,0 +1,213 @@
+/// Everything that waits on the network, off the UI thread. The workers hold no state between jobs and never
+/// see the Keychain. Each answer goes back over a channel, then wakes the window.
+namespace mac
+
+/// Wakes the window's event wait from a worker thread.
+pub shareable extern service WakeSys {
+    fn post_event(host: u64, kind: u64, mods: u64, a: i64, b: i64) -> u64 = "blood_ui_post_event"
+}
+
+priv const WAKE: u64 = 0x4100u64
+
+priv const TIMEOUT_MS: u64 = 15_000u64
+
+/// How long a sign-in waits for the browser.
+priv const SIGN_IN_MS: u64 = 600_000u64
+
+/// Turns the wheel under the pointer by `down` points, then says the pointer is still there, so a dragged card
+/// takes its aim from what scrolled under it. The host reads both in sixteenths of a point.
+fn scroll_under(host: u64, x: f32, y: f32, down: f32) needs { WakeSys } {
+    let _ = WakeSys.post_event(host, ui.engine.EV_SCROLL.to_u64(), 0u64, 0i64, std.f32.round(0.0 - down * 16.0).to_i64())
+    let _ = WakeSys.post_event(host, ui.engine.EV_MOVE.to_u64(), 0u64, std.f32.round(x * 16.0).to_i64(), std.f32.round(y * 16.0).to_i64())
+}
+
+enum Job {
+    Api { host: u64, url: str, method: str, body: str, bearer: str, account: str, day_start: i64 }
+    Refresh { host: u64, url: str, form: str }
+}
+
+struct SignIn {
+    host: u64
+    server: str
+    attempt: u64
+}
+
+enum Event {
+    Reply { status: u16, body: str }
+    Refreshed { status: u16, body: str }
+    Browser { url: str }
+    SignedIn { client_id: str, token_endpoint: str, body: str }
+    SignInFailed
+}
+
+priv fn deliver(done: std.sync.Channel<Event>, host: u64, move event: Event) needs { WakeSys } {
+    let _ = done.try_send(move event)
+    let _ = WakeSys.post_event(host, WAKE, 0u64, 0i64, 0i64)
+}
+
+/// Status 0 means the server was never reached.
+priv fn fetch(move request: http.ClientRequest) -> (u16, str) needs { http.Client } {
+    let timeout = http.ClientTimeout { connect_ms: 10_000, headers_ms: TIMEOUT_MS, total_ms: TIMEOUT_MS, idle_ms: TIMEOUT_MS }
+    try {
+        let response = http.Client.execute(request.with_timeout(timeout))?
+        let status = response.status
+        let body = response.text()?
+        (status, body)
+    } catch {
+        http.ClientError.Request { .. } => (0u16, "")
+        http.ClientError.Response { .. } => (0u16, "")
+    }
+}
+
+/// A method the app does not know is answered here as the server would, so the store drops it and reads again.
+priv fn call_api(url: str, method: str, body: str, bearer: str, account: str, day_start: i64) -> (u16, str) needs { http.Client } {
+    let verb = match method {
+        "GET" => http.Method.Get
+        "POST" => http.Method.Post
+        "PATCH" => http.Method.Patch
+        "DELETE" => http.Method.Delete
+        _ => return (405u16, "")
+    }
+    try {
+        let request = http.ClientRequest.new(verb, url)
+            .with_header("X-Requested-With", "XMLHttpRequest")?
+            .with_header("x-day-start", "$day_start")?
+            .with_bearer(bearer)?
+        if method == "GET" { return fetch(move request) }
+        let write = request.with_json_body(body)
+        if account.is_empty() { fetch(move write) } else { fetch(write.with_header("x-account", account)?) }
+    } catch {
+        http.InvalidHeader.EmptyBearerToken | http.InvalidHeader.EmptyName => (401u16, "")
+        http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } => (401u16, "")
+    }
+}
+
+priv fn post_text(url: str, kind: str, body: str) -> (u16, str) needs { http.Client } {
+    try {
+        fetch(http.ClientRequest.post(url).with_text_body(body).with_header("Content-Type", kind)?)
+    } catch {
+        http.InvalidHeader.EmptyBearerToken | http.InvalidHeader.EmptyName => (0u16, "")
+        http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } => (0u16, "")
+    }
+}
+
+priv const FORM: str = "application/x-www-form-urlencoded"
+
+fn api_worker(jobs: std.sync.Channel<Job>, done: std.sync.Channel<Event>) needs { http.Client, WakeSys } {
+    loop {
+        let job = try { jobs.recv()? } catch { std.sync.ChannelClosed { .. } => return }
+        match move job {
+            .Api { host, url, method, body, bearer, account, day_start } => {
+                let (status, text) = call_api(url, method, body, bearer, account, day_start)
+                deliver(done, host, .Reply { status, body: move text })
+            }
+            .Refresh { host, url, form } => {
+                let (status, text) = post_text(url, FORM, form)
+                deliver(done, host, .Refreshed { status, body: move text })
+            }
+        }
+    }
+}
+
+priv fn secret() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let bytes = std.sys.Random.bytes(32u64)?
+    auth.url_text(bytes.view_of())
+}
+
+/// Waits until `fd` can be read, in short steps, so a newer attempt or a quit ends the wait.
+priv fn readable(fd: std.os.Fd, wait_ms: u64, wanted: std.sync.Atomic<u64>, attempt: u64) -> bool
+    needs { std.sys.Poll } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poller) ?? ()
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    let waited: u64 = 0
+    while waited < wait_ms && wanted.load(.SeqCst) == attempt {
+        if std.sys.Poll.wait(mut poller, mut events, .Some(250_000_000u64))? > 0u64 { return true }
+        waited += 250u64
+    }
+    false
+}
+
+priv fn answer(peer: std.os.Fd, status: str, text: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    let page = "HTTP/1.1 $status\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: ${text.len()}\r\nConnection: close\r\n\r\n$text"
+    std.sys.Net.send(peer, page)?
+}
+
+/// Takes browser requests until one carries this sign-in's `state`. Anything else is turned away.
+priv fn await_code(listener: std.os.Fd, state: str, wanted: std.sync.Atomic<u64>, attempt: u64) -> Option<str>
+    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let strangers: u64 = 0
+    while strangers < 32u64 {
+        if !readable(listener, SIGN_IN_MS, wanted, attempt)? { return .None }
+        let peer = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move peer)
+        let got = std.bytes.Bytes.new()
+        while got.len() < 8192u64 && readable(peer, 2_000u64, wanted, attempt)? {
+            if std.sys.Net.recv_upto(peer, mut got, 8192u64)? == 0u64 { break }
+            let so_far = std.text.from_utf8_lossy(got.view_of())
+            if so_far.contains("\r\n") { break }
+        }
+        let text = std.text.from_utf8_lossy(got.view_of())
+        let lines = text.split("\r\n")
+        match auth.callback(if lines.is_empty() { "" } else { lines[0] }, state) {
+            .Code(code) => {
+                answer(peer, "200 OK", "Signed in. Go back to Life Dashboard.\n")?
+                return .Some(code.clone())
+            }
+            .Denied => {
+                answer(peer, "200 OK", "Not signed in. Go back to Life Dashboard to try again.\n")?
+                return .None
+            }
+            .Stranger => {
+                answer(peer, "400 Bad Request", "This is not the sign-in Life Dashboard is waiting for.\n")?
+                strangers += 1
+            }
+        }
+    }
+    .None
+}
+
+priv fn sign_in(job: SignIn, done: std.sync.Channel<Event>, wanted: std.sync.Atomic<u64>) -> Option<Event>
+    needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Random, WakeSys } fails { std.sys.IoError, std.os.Errno } {
+    let server = job.server.clone()
+    let (found, body) = fetch(http.ClientRequest.get("$server/.well-known/oauth-authorization-server"))
+    if found != 200u16 { return .None }
+    let .Some(points) = auth.endpoints(server, body) else { return .None }
+
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let redirect = "http://127.0.0.1:$port/callback"
+
+    let (made, reply) = post_text(points.registration_endpoint, "application/json", auth.registration(redirect))
+    if made != 200u16 && made != 201u16 { return .None }
+    let .Some(client) = auth.client_id(reply) else { return .None }
+
+    let verifier = secret()?
+    let state = secret()?
+    deliver(done, job.host, .Browser { url: auth.authorize_url(points.authorization_endpoint, client, redirect, state, verifier) })
+    let .Some(code) = await_code(listener, state, wanted, job.attempt)? else { return .None }
+
+    let (status, tokens) = post_text(points.token_endpoint, FORM, auth.exchange_form(client, redirect, code, verifier))
+    if status != 200u16 { return .None }
+    .Some(.SignedIn { client_id: client.clone(), token_endpoint: points.token_endpoint.clone(), body: move tokens })
+}
+
+/// One sign-in at a time. `wanted` names the newest attempt, and an older one gives up.
+fn sign_in_worker(jobs: std.sync.Channel<SignIn>, done: std.sync.Channel<Event>, wanted: std.sync.Atomic<u64>)
+    needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Random, WakeSys } {
+    loop {
+        let job = try { jobs.recv()? } catch { std.sync.ChannelClosed { .. } => return }
+        if wanted.load(.SeqCst) != job.attempt { continue }
+        let event = try { sign_in(job, done, wanted)? } catch {
+            std.sys.IoError { .. } => Option<Event>.None
+            std.os.Errno { .. } => Option<Event>.None
+        }
+        if wanted.load(.SeqCst) != job.attempt { continue }
+        match move event {
+            .Some(e) => deliver(done, job.host, move e)
+            .None => deliver(done, job.host, .SignInFailed)
+        }
+    }
+}

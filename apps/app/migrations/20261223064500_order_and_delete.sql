@@ -1,0 +1,2 @@
+ALTER TABLE items ADD COLUMN position REAL;
+ALTER TABLE items ADD COLUMN deleted INTEGER;

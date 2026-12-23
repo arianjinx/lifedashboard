@@ -1,0 +1,31 @@
+/// The test build. It talks only to a server on this Mac, and keeps its items and its sign-in apart from the
+/// real ones. `LIFE_SERVER` and `LIFE_DATA` are required; `LIFE_BROWSER_FILE` takes the place of the browser.
+namespace rig
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        ui.WindowHost,
+        mac.WakeSys,
+        mac.WindowSys,
+        ui.desktop.KeychainSys,
+        ui.desktop.CredentialHost.Live,
+        ui.desktop.DesktopSys,
+        ui.desktop.Host.Live,
+        http.DnsLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true, ..http.ClientFetchConfig.default() }),
+    } {
+        let server = std.sys.Env.var("LIFE_SERVER") ?? ""
+        let data = std.sys.Env.var("LIFE_DATA") ?? ""
+        if !server.starts_with("http://127.0.0.1:") || data.is_empty() { return 2u8 }
+        let shipped = mac.bundle_config()
+        mac.start(mac.Config {
+            server: server.clone()
+            keychain: "com.example.lifedashboard.test"
+            data: data.clone()
+            fonts: shipped.fonts.clone()
+            browser_file: std.sys.Env.var("LIFE_BROWSER_FILE") ?? ""
+        })
+    }
+}

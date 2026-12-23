@@ -1,0 +1,68 @@
+namespace screen.field_tests
+
+priv fn on(mut s: life.App, move m: life.Msg, move c: ui.Cmds<life.Msg>) -> ui.Cmds<life.Msg> { screen.on(mut s, move m, mut c); c }
+
+/// Whether `id` is on screen, or still fading out of it.
+priv fn drawn(w: ui.Scene<life.Msg>, id: ui.Id) -> bool {
+    for shown in w.slab.shown.id { if shown == id { return true } }
+    false
+}
+
+/// Whether the field shows a hint, and whether its own text has a colour to be seen in.
+priv fn seen(w: ui.Scene<life.Msg>, at: ui.engine.FieldBinding) -> (bool, bool) {
+    let d = w.slab.v.decl
+    let node = at.node.to_u64()
+    let box = ui.Id { bits: d.id[d.parent[node].to_u64()].bits }
+    let hint = drawn(w, box.child("hint").child("text")) || drawn(w, box.child("hint").child("one"))
+    let ink = d.styles[d.style[node].to_u64()].color
+    (hint, !(ink is .Some(c) && c == ui.Color.clear()))
+}
+
+/// Composes in each empty field on screen, as an input method or dictation does. Returns how many there were.
+priv fn compose_in_each(mut s: life.App) -> u64 {
+    let w = ui.Scene.open<life.Msg>(1024, 1280.0, 900.0)
+    let sh = ui.Window.headless(.Dark)
+    let text = ui.OutlineText {}
+    let _ = w.step_with(s, mut sh, text, screen.draw)
+    let fields: Vec<ui.Id> = []
+    for f in w.slab.v.fields { fields.push(f.id) }
+    let count: u64 = 0
+    for id in fields {
+        w.input_with(mut s, .Focus { id }, screen.draw, on)
+        // A dialog keeps the keyboard from the fields behind it.
+        if w.focused() != id { continue }
+        count += 1
+        for words in ["renew", ""] {
+            w.input_with(mut s, .Preedit { text: words.clone(), cursor_start: 0u32, cursor_end: 0u32 }, screen.draw, on)
+            s.composing = screen.composed_in(w)
+            assert (s.composing == id.bits) == !words.is_empty()
+            w.pending = .Rebuild(.Msg)
+            let _ = w.step_with(s, mut sh, text, screen.draw)
+            for f in w.slab.v.fields {
+                let composed = f.id == id && !words.is_empty()
+                let (hint, ink) = seen(w, f)
+                assert hint == !composed
+                assert ink == composed
+            }
+        }
+    }
+    count
+}
+
+// The orb cannot link the native screen, and the browser hides its own hints.
+@target(os: "macos")
+test "a field shows its hint or the words being composed in it, never both and never neither" {
+    let s = life.App.open("device-a")
+    s.store.status = life.Status.Synced
+    s.width = 1280.0
+    assert compose_in_each(mut s) == 2
+
+    let _ = s.apply(.New(.Do))
+    assert compose_in_each(mut s) >= 2
+    let _ = s.apply(.CloseEditor)
+
+    let _ = s.apply(.Settings)
+    s.settings = .Some(life.Settings { goals: [] })
+    s.goals = ["", ""]
+    assert compose_in_each(mut s) >= 4
+}

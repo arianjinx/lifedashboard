@@ -1,0 +1,19 @@
+/// The Mac app: one window over the shared screen, with its requests on background workers.
+Package {
+    name: "mac"
+    src: "."
+    deps: [
+        Dep { name: "auth", source: .Path { path: "auth" } }
+        Dep { name: "life", source: .Path { path: "../../../packages/life" } }
+        Dep { name: "screen", source: .Path { path: "../../../packages/screen" }, allow_ffi: true }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "ui.desktop", source: .Blood, allow_ffi: true }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    ffi: Ffi {
+        symbols: ["blood_ui_post_event", "life_mac_*"]
+        macos: Link { c_sources: ["desktop.m"], c_flags: ["-fobjc-arc", "-Wall", "-Wextra", "-Wno-unused-parameter"], frameworks: ["AppKit", "CoreText"] }
+    }
+    batches: [Batch { name: "mac", include: ["apps/app/mac/*.blood"] }]
+}

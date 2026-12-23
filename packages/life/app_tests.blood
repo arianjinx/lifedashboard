@@ -1,0 +1,691 @@
+namespace life.app_tests
+
+test "adding from the field uses the picked area and priority, then clears the field" {
+    let s = life.App.open("device-a")
+    let _ = s.apply(.PickArea(.Buy))
+    let _ = s.apply(.PickPriority(.High))
+    let _ = s.apply(.Draft("Coffee filters"))
+    assert s.apply(.Add) is .Some(f) && f == life.Focus.Dump
+    assert s.draft.is_empty()
+    assert s.priority is .Open
+    assert s.store.items.len() == 1
+    assert s.store.items[0].area is .Buy
+    assert s.store.items[0].priority is .High
+}
+
+test "a blank field adds nothing and keeps the priority" {
+    let s = life.App.open("device-a")
+    let _ = s.apply(.PickPriority(.Low))
+    let _ = s.apply(.Draft("   "))
+    let _ = s.apply(.Add)
+    assert s.store.items.is_empty()
+    assert s.priority is .Low
+}
+
+test "the filter ignores case and combines with prioritized only" {
+    let s = life.App.open("device-a")
+    assert s.store.add("Menu bar APP", .Idea, .Open)
+    assert s.store.add("Walk", .Routine, .Low)
+    let _ = s.apply(.Filter(" app "))
+    assert s.passes(s.store.items[0])
+    assert !s.passes(s.store.items[1])
+    let _ = s.apply(.OnlyPrioritized)
+    assert !s.passes(s.store.items[0])
+    let _ = s.apply(.Filter(""))
+    assert s.passes(s.store.items[1])
+}
+
+test "one menu is open at a time, and any other action closes it" {
+    let s = life.App.open("device-a")
+    let _ = s.apply(.Toggle(.Area))
+    let _ = s.apply(.Toggle(.Priority))
+    assert s.menu is .Some(m) && m == life.Menu.Priority
+    let _ = s.apply(.Toggle(.Priority))
+    assert s.menu is .None
+    let _ = s.apply(.Toggle(.Area))
+    let _ = s.apply(.Show(.Only(.Buy)))
+    assert s.menu is .None
+}
+
+test "a long word is broken so it never leaves its card" {
+    let word = "https://example.com/a-very-long-address-with-no-spaces-in-it-at-all"
+    let parts = life.lines("See $word", life.FACE_TEXT, 14.0, 120.0)
+    assert parts.len() > 3
+    assert std.text.join(parts, "") == "See$word"
+}
+
+test "a title that is too long stays in the field and says why" {
+    let s = life.App.open("device-a")
+    let long = ""
+    for _ in 0..501 { long.push("a") }
+    let _ = s.apply(.Draft(long))
+    let _ = s.apply(.Add)
+    assert s.draft.len() == 501
+    assert s.store.items.is_empty()
+    assert !s.store.notice.is_empty()
+}
+
+/// Three items in Do, in this order: A, B, C.
+priv fn listed() -> life.App {
+    let s = life.App.open("device-a")
+    let _ = s.store.next_request()
+    s.store.reply(200, "{\"items\":[{\"id\":\"item-a\",\"title\":\"A\",\"area\":\"do\",\"priority\":\"open\",\"position\":10},{\"id\":\"item-b\",\"title\":\"B\",\"area\":\"do\",\"priority\":\"low\",\"position\":20},{\"id\":\"item-c\",\"title\":\"C\",\"area\":\"do\",\"priority\":\"open\",\"position\":30}],\"cleared_today\":0}")
+    s
+}
+
+priv fn order(s: life.App) -> str {
+    let text = ""
+    for item in s.store.items { text.push(item.title) }
+    text
+}
+
+priv fn drop_on(mut s: life.App, id: str, move target: life.Target) {
+    let _ = s.apply(.Lift(life.Drag { id: id.clone(), x: 0.0, y: 0.0, target: .Some(move target) }))
+    let _ = s.apply(.Drop)
+    assert s.drag is .None
+}
+
+test "a dropped card takes the place of the card under it, in both directions" {
+    let s = listed()
+    drop_on(mut s, "item-a", .Card("item-c"))
+    assert order(s) == "BCA"
+    drop_on(mut s, "item-a", .Card("item-b"))
+    assert order(s) == "ABC"
+    drop_on(mut s, "item-a", .Card("item-b"))
+    assert order(s) == "BAC"
+    drop_on(mut s, "item-b", .End(.Buy))
+    assert s.store.items[2].area is .Buy
+    let _ = s.apply(.Lift(life.Drag { id: "item-a", x: 0.0, y: 0.0, target: .Some(.Card("item-c")) }))
+    let _ = s.apply(.DropBack)
+    assert order(s) == "ACB"
+}
+
+test "New item opens an empty dialog in the asked area and adds the item on save" {
+    let s = life.App.open("device-a")
+    assert s.apply(.New(.Buy)) is .Some(f) && f == life.Focus.Title
+    let _ = s.apply(.Save)
+    assert s.editor is .Some(_) && !s.store.notice.is_empty()
+    let _ = s.apply(.Title("Filters"))
+    let _ = s.apply(.EditPriority(.High))
+    let _ = s.apply(.Save)
+    assert s.editor is .None && s.store.notice.is_empty()
+    assert s.store.items[0].title == "Filters" && s.store.items[0].area is .Buy && s.store.items[0].priority is .High
+}
+
+test "the dialog edits, moves and deletes the item it was opened for, and delete can be undone" {
+    let s = listed()
+    let _ = s.apply(.Edit("item-b"))
+    let _ = s.apply(.Shift(false))
+    assert order(s) == "BAC"
+    let _ = s.apply(.Shift(false))
+    assert order(s) == "BAC"
+    let _ = s.apply(.Shift(true))
+    let _ = s.apply(.Shift(true))
+    assert order(s) == "ACB"
+    let _ = s.apply(.Title("B2"))
+    let _ = s.apply(.Save)
+    assert order(s) == "ACB2"
+    let _ = s.apply(.Edit("item-b"))
+    let _ = s.apply(.Delete)
+    assert order(s) == "AC"
+    let _ = s.apply(.Undo)
+    assert order(s) == "ACB2" && s.undo is .None
+}
+
+test "an offer to undo outlives the timer of the offer before it" {
+    let s = listed()
+    let _ = s.apply(.Done("item-a"))
+    let .Some(first) = s.undo else { assert false; return }
+    let turn = first.turn
+    let _ = s.apply(.Done("item-b"))
+    let _ = s.apply(.Forget(turn))
+    assert s.undo is .Some(u) && u.ids[0] == "item-b"
+}
+
+test "a log out empties everything, and asks first when something is unsent" {
+    let s = listed()
+    let _ = s.apply(.Draft("secret"))
+    let _ = s.apply(.LogOut)
+    assert s.take_log_out() && !s.take_log_out()
+    assert s.store.items.is_empty() && s.draft.is_empty() && s.store.page().is_empty()
+    assert s.store.status is .SignedOut
+
+    let busy = listed()
+    let _ = busy.apply(.Done("item-a"))
+    let _ = busy.apply(.LogOut)
+    assert busy.leaving && !busy.take_log_out()
+    let _ = busy.apply(.Stay)
+    assert !busy.leaving && busy.store.items.len() == 2
+    let _ = busy.apply(.LogOut)
+    let _ = busy.apply(.LeaveNow)
+    assert busy.take_log_out() && busy.store.unsent().is_empty() && busy.undo is .None
+}
+
+test "what was typed but not saved comes back in the next run" {
+    let s = listed()
+    let _ = s.apply(.Draft("half a thou"))
+    let _ = s.apply(.Edit("item-b"))
+    let _ = s.apply(.Notes("Long entry\nsecond line"))
+    let _ = s.apply(.Done("item-c"))
+    let next = life.App.open("device-b")
+    assert next.restore(s.kept())
+    assert next.draft == "half a thou" && next.store.waiting() == 1
+    let .Some(e) = next.editor else { assert false; return }
+    assert e.notes == "Long entry\nsecond line" && e.title == "B" && e.priority is .Low
+    let old = life.App.open("device-c")
+    assert old.restore(s.store.unsent()) && old.store.waiting() == 1
+    assert !old.restore("not json")
+    assert life.App.open("device-d").kept().is_empty()
+}
+
+test "an entry without a title is named after its first words" {
+    let s = life.App.open("device-a")
+    let _ = s.apply(.New(.Journal))
+    let _ = s.apply(.Notes("Begin the day by telling yourself that you will meet people who interrupt you.\nThey act so because they do not know better."))
+    let _ = s.apply(.Save)
+    assert s.store.items[0].title == "Begin the day by telling yourself that you will meet people..."
+    assert s.store.items[0].notes.contains("know better")
+    let id = s.store.items[0].id.clone()
+    let _ = s.apply(.Edit(id))
+    let _ = s.apply(.Notes("Begin again."))
+    let _ = s.apply(.Save)
+    assert s.store.items[0].title == "Begin again." && !s.store.items[0].has_title()
+}
+
+test "journal numbers read as Marcus Aurelius would have written them" {
+    let seen = ""
+    for n in [1u64, 4, 9, 14, 40, 1984] { seen.push("${life.roman(n)} ") }
+    assert seen == "I IV IX XIV XL MCMLXXXIV "
+}
+
+test "notes keep their own line breaks" {
+    assert std.text.join(life.paragraphs("One\n\nTwo", life.FACE_TEXT, 14.0, 300.0), "|") == "One||Two"
+}
+
+priv fn line(s: life.App, name: str) -> u64 {
+    let choices = s.choices(.Card("item-b"))
+    for n in 0..choices.len() { if choices[n].name == name { return n } }
+    999
+}
+
+test "a line of a card's menu acts on that card, and the keyboard goes back to it" {
+    let s = listed()
+    assert s.apply(.Point(life.Context { spot: .Card("item-b"), x: 10.0, y: 10.0 })) is .Some(f) && f is .Choice(0)
+    assert s.apply(.Choose(line(s, "High"))) is .Some(f) && f is .Card("item-b")
+    assert s.context is .None
+    assert s.store.items[1].priority is .High
+    let _ = s.apply(.Point(life.Context { spot: .Card("item-b"), x: 10.0, y: 10.0 }))
+    let _ = s.apply(.Choose(line(s, "Buy")))
+    assert s.store.find("item-b") is .Some(item) && item.area is .Buy
+}
+
+test "a menu line does nothing once the menu is closed or its card is gone" {
+    let s = listed()
+    let last = line(s, "Delete")
+    let _ = s.apply(.Choose(last))
+    assert order(s) == "ABC"
+    let _ = s.apply(.Point(life.Context { spot: .Card("item-b"), x: 10.0, y: 10.0 }))
+    s.store.delete("item-b")
+    let _ = s.apply(.Choose(last))
+    assert order(s) == "AC"
+}
+
+test "deleting a card moves the keyboard to the next one, then to the one before, then home" {
+    let s = listed()
+    assert s.apply(.Remove("item-b")) is .Some(f) && f is .Card("item-c")
+    assert s.apply(.Remove("item-c")) is .Some(f) && f is .Card("item-a")
+    assert s.apply(.Remove("item-a")) is .Some(f) && f is .Home
+}
+
+test "a dialog closed with new words in it can be opened again, and one without can not" {
+    let s = listed()
+    let _ = s.apply(.Edit("item-a"))
+    let _ = s.apply(.CloseEditor)
+    assert s.closed.is_empty()
+    let _ = s.apply(.New(.Journal))
+    let _ = s.apply(.Notes("A long evening."))
+    let _ = s.apply(.CloseEditor)
+    assert s.editor is .None
+    let _ = s.apply(.Done("item-a"))
+    let _ = s.apply(.Resume)
+    assert s.editor is .Some(e) && e.notes == "A long evening." && e.area is .Journal
+}
+
+test "words closed without saving outlive a restart, and other words never push them out" {
+    let s = listed()
+    for text in ["First thought", "Second thought"] {
+        let _ = s.apply(.New(.Do))
+        let _ = s.apply(.Title(text.clone()))
+        let _ = s.apply(.CloseEditor)
+    }
+    let _ = s.apply(.Edit("item-b"))
+    let _ = s.apply(.Notes("Third"))
+    let _ = s.apply(.New(.Buy))
+    let next = life.App.open("device-b")
+    assert next.restore(s.kept())
+    assert next.closed.len() == 3
+    let _ = next.apply(.Resume)
+    assert next.editor is .Some(e) && e.notes == "Third" && e.id is .Some(id) && id == "item-b"
+    let _ = next.apply(.CloseEditor)
+    let _ = next.apply(.Discard)
+    let _ = next.apply(.Resume)
+    assert next.editor is .Some(e) && e.title == "Second thought"
+}
+
+test "two tabs that are gone both give back what was typed in them" {
+    let next = life.App.open("device-c")
+    for name in ["one", "two"] {
+        let tab = listed()
+        let _ = tab.apply(.Draft("draft $name"))
+        let _ = tab.apply(.New(.Journal))
+        let _ = tab.apply(.Notes("entry $name"))
+        assert next.restore(tab.kept())
+    }
+    assert next.draft == "draft one" && next.editor is .Some(e) && e.notes == "entry one"
+    assert next.closed.len() == 2 && next.closed[0].title == "draft two" && next.closed[1].notes == "entry two"
+}
+
+test "saving an item that is gone keeps its words as a new item" {
+    let s = listed()
+    let _ = s.apply(.Edit("item-b"))
+    let _ = s.apply(.Notes("Do not lose this"))
+    s.store.delete("item-b")
+    let _ = s.apply(.Save)
+    let last = s.store.items[s.store.items.len() - 1]
+    assert s.editor is .None && last.id != "item-b" && last.title == "B" && last.notes == "Do not lose this"
+}
+
+test "a log out asks before it deletes words that were closed without saving" {
+    let s = listed()
+    let _ = s.apply(.New(.Do))
+    let _ = s.apply(.Title("Half a thought"))
+    let _ = s.apply(.CloseEditor)
+    let _ = s.apply(.LogOut)
+    assert s.leaving && !s.take_log_out()
+    let _ = s.apply(.LeaveNow)
+    assert s.take_log_out() && s.closed.is_empty() && s.kept().is_empty()
+}
+
+test "Escape ends a drag without moving the card" {
+    let s = listed()
+    let _ = s.apply(.Lift(life.Drag { id: "item-c", x: 0.0, y: 0.0, target: .Some(.Card("item-a")) }))
+    let _ = s.apply(.Refuse)
+    let _ = s.apply(.DropBack)
+    assert order(s) == "ABC"
+    assert !s.refused
+}
+
+test "going back clears the filter first, then leaves the done list" {
+    let s = listed()
+    let _ = s.apply(.Show(.Done))
+    let _ = s.apply(.Filter("x"))
+    let _ = s.apply(.Back)
+    assert s.filter.is_empty() && s.shown is .Done
+    let _ = s.apply(.Back)
+    assert s.shown is .Cards
+}
+
+test "an action on a selected card reaches the whole selection, and undo brings it all back" {
+    let s = listed()
+    let _ = s.apply(.Pick("item-c"))
+    let _ = s.apply(.Pick("item-a"))
+    let _ = s.apply(.Rank("item-a", .High))
+    assert s.count_at(.High) == 2
+    let _ = s.apply(.Copy("item-c"))
+    assert s.copy == "A\n\nC"
+    assert s.apply(.Done("item-c")) is .Some(f) && f is .Page
+    assert order(s) == "B" && s.selected.is_empty()
+    let _ = s.apply(.Undo)
+    assert order(s) == "ABC"
+}
+
+test "an action on a card outside the selection reaches only that card" {
+    let s = listed()
+    let _ = s.apply(.Pick("item-a"))
+    let _ = s.apply(.Pick("item-b"))
+    let _ = s.apply(.Remove("item-c"))
+    assert order(s) == "AB"
+}
+
+test "a selected item that the filter hides is left alone" {
+    let s = listed()
+    let _ = s.apply(.PickAll)
+    let _ = s.apply(.Filter("b"))
+    assert s.picked().len() == 1
+    let _ = s.apply(.Remove("item-b"))
+    let _ = s.apply(.Filter(""))
+    assert order(s) == "AC"
+}
+
+test "dragging one selected card moves them all, in the order they had" {
+    let s = listed()
+    let _ = s.apply(.Pick("item-b"))
+    let _ = s.apply(.Pick("item-a"))
+    let _ = s.apply(.Lift(life.Drag { id: "item-b", x: 0.0, y: 0.0, target: .Some(.Card("item-c")) }))
+    let _ = s.apply(.Drop)
+    assert order(s) == "CAB"
+    let _ = s.apply(.Lift(life.Drag { id: "item-a", x: 0.0, y: 0.0, target: .Some(.End(.Buy)) }))
+    let _ = s.apply(.Drop)
+    assert s.count_in(.Buy) == 2 && s.store.find("item-c") is .Some(c) && !(c.area is .Buy)
+}
+
+test "a run is picked from the last picked card, in either direction" {
+    let s = listed()
+    let _ = s.apply(.Pick("item-b"))
+    let _ = s.apply(.PickTo("item-c"))
+    assert !s.is_selected("item-a") && s.picked().len() == 2
+    let _ = s.apply(.PickTo("item-a"))
+    assert !s.is_selected("item-c") && s.picked().len() == 2
+    let _ = s.apply(.Filter("c"))
+    let _ = s.apply(.PickTo("item-c"))
+    assert s.selected.len() == 1 && s.is_selected("item-c")
+}
+
+test "nothing is deleted for good without a yes" {
+    let s = listed()
+    let _ = s.apply(.Remove("item-a"))
+    let _ = s.apply(.Remove("item-b"))
+    let _ = s.apply(.AskEmpty)
+    assert s.purging.len() == 2
+    let _ = s.apply(.KeepTrash)
+    assert s.store.trash.len() == 2
+    let _ = s.apply(.AskPurge("item-a"))
+    let _ = s.apply(.PurgeNow)
+    assert s.store.trash.len() == 1 && s.store.trash[0].id == "item-b"
+    assert s.purging.is_empty() && s.undo is .None
+}
+
+test "a put back is offered for undo, which moves the item to the trash again" {
+    let s = listed()
+    let _ = s.apply(.Remove("item-b"))
+    assert s.undo is .Some(u) && u.step == life.Step.Trashed
+    let _ = s.apply(.Show(.Trash))
+    let _ = s.apply(.Reopen("item-b"))
+    assert order(s) == "ABC" && s.store.trash.is_empty()
+    assert s.undo is .Some(u) && u.step == life.Step.PutBack
+    let _ = s.apply(.Undo)
+    assert order(s) == "AC" && s.store.trash.len() == 1 && s.undo is .None
+}
+
+priv const HOME: str = "{\"items\":[{\"id\":\"mine-1\",\"title\":\"Insurance\",\"area\":\"do\",\"priority\":\"low\",\"position\":1000},{\"id\":\"ours-1\",\"title\":\"Trip\",\"area\":\"do\",\"priority\":\"low\",\"position\":2000,\"shared\":true},{\"id\":\"hers-1\",\"title\":\"Gift\",\"area\":\"do\",\"priority\":\"low\",\"position\":3000,\"shared\":true,\"by\":\"her@example.com\",\"whom\":\"me@example.com\"}],\"cleared_today\":0,\"account\":\"me@example.com\",\"others\":[{\"email\":\"her@example.com\",\"name\":\"Her\"}]}"
+
+priv fn at_home() -> life.App {
+    let s = life.App.open("device-a")
+    let _ = s.store.next_request()
+    s.store.reply(200, HOME)
+    s
+}
+
+test "private and shared items are never on the same list, and typed ones start private" {
+    let s = at_home()
+    assert s.listed() == ["mine-1"]
+    let _ = s.apply(.ShowList(.Family))
+    assert s.listed() == ["ours-1", "hers-1"]
+    assert s.count_in(.Do) == 2
+    let _ = s.apply(.Draft("Surprise party"))
+    let _ = s.apply(.AddTyped)
+    assert s.list is .Mine
+    assert !s.store.items[s.store.items.len() - 1].shared
+    let _ = s.apply(.Show(.Trash))
+    let _ = s.apply(.ShowList(.Family))
+    assert s.shown is .Cards
+}
+
+test "sharing asks the server once, and undo makes the item private again" {
+    let s = at_home()
+    let _ = s.apply(.Share("mine-1", true))
+    assert s.listed().is_empty()
+    let .Some(r) = s.store.next_request() else { assert false; return }
+    assert r.path == "/api/items/mine-1" && r.body.contains("\"shared\":true")
+    let _ = s.apply(.Undo)
+    assert s.listed() == ["mine-1"]
+    s.store.reply(204, "")
+    let .Some(back) = s.store.next_request() else { assert false; return }
+    assert back.body.contains("\"shared\":false")
+}
+
+test "an item someone else added can be marked done, but not deleted or made private" {
+    let s = at_home()
+    let _ = s.apply(.ShowList(.Family))
+    for choice in s.choices(.Card("hers-1")) { assert choice.name != "Delete" && choice.name != "Make private" }
+    let _ = s.apply(.Remove("hers-1"))
+    let _ = s.apply(.Share("hers-1", false))
+    assert s.listed() == ["ours-1", "hers-1"]
+    assert s.store.waiting() == 0 && !s.store.notice.is_empty()
+    let _ = s.apply(.PickAll)
+    let _ = s.apply(.Remove("ours-1"))
+    assert s.listed() == ["hers-1"]
+    let _ = s.apply(.Done("hers-1"))
+    assert s.store.waiting() == 2
+}
+
+test "a saved dialog keeps who sees the item, also after a restart in the middle" {
+    let s = at_home()
+    let _ = s.apply(.ShowList(.Family))
+    let _ = s.apply(.Edit("ours-1"))
+    let _ = s.apply(.Title("Weekend trip"))
+    let _ = s.apply(.EditWhom("her@example.com"))
+    let next = at_home()
+    assert next.restore(s.kept())
+    let _ = next.apply(.Save)
+    let .Some(item) = next.store.find("ours-1") else { assert false; return }
+    assert item.shared && item.whom == "her@example.com" && item.title == "Weekend trip"
+    let _ = next.apply(.Edit("ours-1"))
+    let _ = next.apply(.EditShared(false))
+    let _ = next.apply(.Save)
+    assert next.store.find("ours-1") is .Some(own) && !own.shared && own.whom.is_empty()
+}
+
+test "words over an item its owner made private again are kept as a private item" {
+    let s = at_home()
+    let _ = s.apply(.ShowList(.Family))
+    let _ = s.apply(.Edit("hers-1"))
+    let _ = s.apply(.Title("Gift for Mom"))
+    let _ = s.apply(.Save)
+    let _ = s.store.next_request()
+    s.store.reply(404, "{\"error\":\"No item with that id.\"}")
+    let .Some(r) = s.store.next_request() else { assert false; return }
+    assert r.method == "POST" && r.body.contains("Gift for Mom") && r.body.contains("\"shared\":false")
+}
+
+priv const SORTED: str = "{\"items\":[{\"title\":\"Finish the page\",\"area\":\"do\",\"level\":\"hard\",\"priority\":\"high\",\"goal\":\"Launch\"},{\"title\":\"Buy rice\",\"notes\":\"5 kg\",\"area\":\"buy\",\"level\":\"easy\",\"priority\":\"low\",\"family\":true},{\"title\":\"Widget\",\"area\":\"idea\",\"level\":\"\",\"priority\":\"open\"}]}"
+
+/// The path of the request the app sends now.
+priv fn sent(mut s: life.App) -> str {
+    match s.next_request() { .Some(r) => "${r.method} ${r.path} ${r.body}", .None => "none" }
+}
+
+/// An app whose dump was sorted, with the review open.
+priv fn sorted() -> life.App {
+    let s = at_home()
+    let _ = s.apply(.Dump)
+    assert sent(mut s) == "GET /api/settings "
+    s.reply(200, "{\"goals\":[\"Launch\"],\"own_key\":false,\"ready\":true}")
+    let _ = s.apply(.Notes("finish the page, buy rice, widget"))
+    let _ = s.apply(.Save)
+    let _ = s.apply(.Save)
+    assert s.is_sorting()
+    assert sent(mut s) == "POST /api/sort {\"text\":\"finish the page, buy rice, widget\"}"
+    assert sent(mut s) == "none"
+    s.reply(200, SORTED)
+    assert s.shown is .Review && s.editor is .None && s.found.len() == 3
+    s
+}
+
+test "a sorted dump saves nothing until it is added, and then each item as it was left" {
+    let s = sorted()
+    assert s.store.items.len() == 3 && s.store.waiting() == 0
+    assert s.found[1].hint && !s.found[1].words.shared
+    let _ = s.apply(.ShareFound(1, true))
+    let _ = s.apply(.DropFound(2))
+    let _ = s.apply(.ChangeFound(0))
+    let _ = s.apply(.Title("Finish the landing page"))
+    let _ = s.apply(.EditPriority(.Medium))
+    let _ = s.apply(.Save)
+    assert s.found[0].chosen && s.store.waiting() == 0
+    let _ = s.apply(.AddFound)
+    assert s.found.is_empty() && s.dump.is_empty() && s.shown is .Cards && s.list is .Mine
+    assert s.store.items.len() == 5 && s.store.waiting() == 2
+    let page = s.store.items[3]
+    assert page.title == "Finish the landing page" && page.level is .Hard && page.priority is .Medium && !page.shared
+    let rice = s.store.items[4]
+    assert rice.notes == "5 kg" && rice.shared
+    let _ = s.apply(.Undo)
+    assert s.store.items.len() == 3 && s.store.trash.len() == 2
+}
+
+test "the text of a dump is never lost: not when sorting fails, when it closes or when the app restarts" {
+    let s = at_home()
+    let _ = s.apply(.Dump)
+    let _ = sent(mut s)
+    s.reply(0, "")
+    let _ = s.apply(.Notes("everything"))
+    let _ = s.apply(.Save)
+    let _ = sent(mut s)
+    s.reply(429, "{\"error\":\"Try again tomorrow.\"}")
+    assert s.editor is .Some(e) && e.notes == "everything"
+    assert s.store.notice == "Try again tomorrow."
+    let _ = s.apply(.CloseEditor)
+    let _ = s.apply(.Resume)
+    assert s.editor is .Some(e) && e.purpose is .Dump && e.notes == "everything"
+
+    let review = sorted()
+    let next = at_home()
+    assert next.restore(review.kept())
+    let _ = next.apply(.Resume)
+    assert next.editor is .Some(e) && e.purpose is .Dump && e.notes == "finish the page, buy rice, widget"
+}
+
+test "words typed while a text is being sorted stay in the open dialog" {
+    let s = at_home()
+    let _ = s.apply(.Dump)
+    let _ = sent(mut s)
+    s.reply(200, "{\"goals\":[]}")
+    let _ = s.apply(.Notes("one"))
+    let _ = s.apply(.Save)
+    let _ = sent(mut s)
+    let _ = s.apply(.Notes("one, two"))
+    s.reply(200, SORTED)
+    assert s.editor is .Some(e) && e.notes == "one, two"
+}
+
+test "goals are kept until the server has them, and a reload does not write over typed ones" {
+    let s = at_home()
+    let _ = s.apply(.Settings)
+    let _ = sent(mut s)
+    s.reply(200, "{\"goals\":[\"Rest\"]}")
+    let _ = s.apply(.AddGoal)
+    let _ = s.apply(.Goal(1, "Launch"))
+    let _ = s.apply(.RaiseGoal(1))
+    let _ = s.apply(.AddGoal)
+    let _ = s.apply(.Back)
+    assert sent(mut s) == "POST /api/goals {\"goals\":[\"Launch\",\"Rest\"]}"
+    s.reply(0, "")
+    assert s.goals_typed && !s.store.notice.is_empty()
+    let next = at_home()
+    assert next.restore(s.kept())
+    let _ = next.apply(.Settings)
+    let _ = sent(mut next)
+    next.reply(200, "{\"goals\":[\"Rest\"]}")
+    assert next.goals[0] == "Launch"
+    let _ = next.apply(.SaveGoals)
+    let _ = sent(mut next)
+    next.reply(204, "")
+    assert !next.goals_typed && next.kept().is_empty()
+}
+
+test "a typed key is never kept on the device, and logging out leaves nothing of a person" {
+    let s = sorted()
+    let _ = s.apply(.Settings)
+    let _ = s.apply(.Goal(0, "Private goal"))
+    let _ = s.apply(.Key("sk-secret"))
+    assert !s.kept().contains("sk-secret")
+    let _ = s.apply(.SaveKey)
+    assert !s.kept().contains("sk-secret")
+    let _ = s.apply(.LogOut)
+    assert s.leaving
+    let _ = s.apply(.LeaveNow)
+    assert s.kept().is_empty() && s.goals.is_empty() && s.found.is_empty() && s.key.is_empty() && s.settings is .None
+    assert sent(mut s) == "none"
+}
+
+priv const NOTION_SOURCES: str = "{\"sources\":[{\"id\":\"s1\",\"name\":\"Inbox\",\"area\":\"\",\"missing\":[\"level\"]},{\"id\":\"s2\",\"name\":\"Diary\",\"area\":\"journal\",\"missing\":[]}]}"
+
+/// The settings page of a person who connected Notion.
+priv fn connected() -> life.App {
+    let s = at_home()
+    let _ = s.apply(.Settings)
+    assert sent(mut s) == "GET /api/settings "
+    s.reply(200, "{\"goals\":[],\"notion\":true,\"ready\":true}")
+    assert sent(mut s) == "GET /api/notion "
+    s.reply(200, NOTION_SOURCES)
+    assert s.has_notion() && s.sources.len() == 2
+    s
+}
+
+test "a move looks first, changes only after a yes, and goes on until Notion has no more" {
+    let s = connected()
+    let _ = s.apply(.PickSource(1))
+    assert s.source_area is .Journal
+    let _ = s.apply(.Look(false))
+    let _ = s.apply(.Carry)
+    assert sent(mut s) == "POST /api/notion/in {\"source\":\"s2\",\"cursor\":\"\",\"apply\":false,\"area\":\"journal\"}"
+    s.reply(200, "{\"new\":100,\"changed\":0,\"left\":0,\"names\":[\"A\"],\"next\":\"0:p\"}")
+    assert sent(mut s) == "POST /api/notion/in {\"source\":\"s2\",\"cursor\":\"0:p\",\"apply\":false,\"area\":\"journal\"}"
+    s.reply(200, "{\"new\":2,\"changed\":3,\"left\":1,\"names\":[\"B\"],\"next\":\"\"}")
+    assert s.move_now is .Some(m) && m.stage is .Ready && m.count() == 105 && m.left == 1 && m.names.len() == 2
+    assert sent(mut s) == "none"
+    let _ = s.apply(.Carry)
+    assert sent(mut s) == "POST /api/notion/in {\"source\":\"s2\",\"cursor\":\"\",\"apply\":true,\"area\":\"journal\"}"
+    s.reply(200, "{\"new\":25,\"changed\":0,\"left\":0,\"names\":[],\"next\":\"25:\"}")
+    let _ = s.store.add("Typed meanwhile", .Do, .Open)
+    assert sent(mut s).starts_with("POST /api/items ")
+    s.reply(204, "")
+    assert sent(mut s).contains("\"cursor\":\"25:\"")
+    s.reply(200, "{\"new\":77,\"changed\":3,\"left\":1,\"names\":[],\"next\":\"\"}")
+    assert s.move_now is .Some(m) && m.stage is .Finished && m.count() == 105 && m.of == 105
+    assert sent(mut s) == "GET /api/items "
+}
+
+test "a stopped or failed move says so, starts nothing more, and still shows what came in" {
+    let s = connected()
+    let _ = s.apply(.Look(true))
+    let _ = sent(mut s)
+    let _ = s.apply(.StopMove)
+    s.reply(200, "{\"new\":1,\"changed\":0,\"left\":0,\"next\":\"0:p\"}")
+    assert s.move_now is .None && sent(mut s) == "none"
+    let _ = s.apply(.Look(false))
+    let _ = sent(mut s)
+    s.reply(200, "{\"new\":1,\"changed\":0,\"left\":0,\"next\":\"\"}")
+    let _ = s.apply(.Carry)
+    let _ = sent(mut s)
+    s.reply(503, "{\"error\":\"Notion asked us to slow down.\"}")
+    assert s.move_now is .None && s.notion_notice.starts_with("Notion asked us to slow down.")
+    assert sent(mut s) == "GET /api/items "
+}
+
+test "a Notion token is never kept, and log out forgets it with the databases" {
+    let s = connected()
+    let _ = s.apply(.Token("ntn_secret"))
+    assert !s.kept().contains("ntn_secret")
+    let _ = s.apply(.SaveToken)
+    assert sent(mut s) == "POST /api/notion/connect {\"token\":\"ntn_secret\"}"
+    s.reply(400, "{\"error\":\"Notion does not accept this token.\"}")
+    assert s.token == "ntn_secret" && s.notion_notice == "Notion does not accept this token."
+    let _ = s.apply(.Look(true))
+    let _ = s.apply(.LogOut)
+    if s.leaving { let _ = s.apply(.LeaveNow) }
+    assert s.token.is_empty() && s.sources.is_empty() && s.move_now is .None && s.notion_notice.is_empty()
+    assert sent(mut s) == "none"
+}
+
+test "a refused key says so beside its field, and the next try clears it" {
+    let s = connected()
+    let _ = s.apply(.Key("bad"))
+    let _ = s.apply(.SaveKey)
+    let _ = sent(mut s)
+    s.reply(400, "{\"error\":\"That does not look like a DeepSeek key.\"}")
+    assert s.key_notice == "That does not look like a DeepSeek key." && s.store.notice.is_empty() && s.key == "bad"
+    let _ = s.apply(.SaveKey)
+    assert s.key_notice.is_empty()
+}

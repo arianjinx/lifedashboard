@@ -1,0 +1,10 @@
+{
+  "extends": "./tsconfig.base.json",
+  "compilerOptions": { "types": ["bun"] },
+  "include": [
+    "alchemy.run.ts",
+    "oxlint.config.ts",
+    "oxfmt.config.ts",
+    "scripts/*.ts"
+  ]
+}

@@ -1,0 +1,60 @@
+namespace life
+
+pub const FACE_ICON: u8 = 16u8
+pub const FACE_TITLE: u8 = 17u8
+pub const FACE_TEXT: u8 = 18u8
+pub const FACE_STRONG: u8 = 19u8
+pub const FACE_CODE: u8 = 20u8
+
+priv fn starts_char(b: u8) -> bool { b < 128 || b >= 192 }
+
+/// Width of one character in 1/1000 em. A character outside ASCII takes the width of "m", so text never overlaps.
+priv fn advance(face: u8, c: u8) -> u64 {
+    let ix = if c >= 32 && c < 127 { (c - 32).to_u64() } else { 77 }
+    let w: u16 = if face == FACE_TITLE { TITLE_WIDTHS[ix] } else if face == FACE_STRONG { STRONG_WIDTHS[ix] } else if face == FACE_CODE { CODE_WIDTHS[ix] } else { TEXT_WIDTHS[ix] }
+    w.to_u64()
+}
+
+pub fn measure(text: str, face: u8, size: f32) -> f32 {
+    let sum: u64 = 0
+    for i in 0..text.len() { if starts_char(text.byte(i)) { sum += advance(face, text.byte(i)) } }
+    std.f32.ceil(sum.to_f32() * size / 1000.0) + 1.0
+}
+
+/// The lines of a text that has its own line breaks. An empty line stays as one.
+pub fn paragraphs(text: str, face: u8, size: f32, width: f32) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in text.split("\n") { for line in lines("$part", face, size, width) { out.push(line.clone()) } }
+    out
+}
+
+/// 1 to 3999 as the Romans wrote it, for the books of a journal.
+pub fn roman(n: u64) -> str {
+    let marks: [(u64, str); 13] = [(1000, "M"), (900, "CM"), (500, "D"), (400, "CD"), (100, "C"), (90, "XC"), (50, "L"), (40, "XL"), (10, "X"), (9, "IX"), (5, "V"), (4, "IV"), (1, "I")]
+    let left = n
+    let out = ""
+    for (value, mark) in marks { while left >= value { out.push(mark); left -= value } }
+    out
+}
+
+/// Breaks `text` into lines no wider than `width`, at spaces, and inside a word that is wider than a line.
+pub fn lines(text: str, face: u8, size: f32, width: f32) -> Vec<str> {
+    let out: Vec<str> = []
+    let line = ""
+    for word in text.split(" ") {
+        let next = if line.is_empty() { "$word" } else { "$line $word" }
+        if measure(next, face, size) <= width { line = move next; continue }
+        if !line.is_empty() { out.push(move line) }
+        line = ""
+        let start: u64 = 0
+        for i in 1..word.len() {
+            if starts_char(word.byte(i)) && measure("${word[start..i]}", face, size) > width - size {
+                out.push("${word[start..i]}")
+                start = i
+            }
+        }
+        line = "${word[start..word.len()]}"
+    }
+    out.push(move line)
+    out
+}

@@ -1,0 +1,1 @@
+ALTER TABLE items ADD COLUMN notes TEXT NOT NULL DEFAULT '' CHECK (length(notes) <= 10000);

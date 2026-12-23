@@ -1,0 +1,1222 @@
+namespace life
+
+@derive(Copy, Eq)
+pub enum Menu { Area, Priority, Account, Source, SourceArea }
+
+/// What the page shows: every area, one area, the done items, the deleted ones, what the AI found in a dump, or the
+/// settings.
+@derive(Copy, Eq)
+pub enum Shown { Cards, Only(Area), Done, Trash, Review, Settings }
+
+/// Whose items are on screen: the person's own, or the ones the family shares.
+@derive(Copy, Eq)
+pub enum List { Mine, Family }
+
+/// What the open dialog is for. `Dump` holds a text to sort in its notes. `Found` changes the review's item with this
+/// number, before it is an item.
+@derive(Copy, Eq)
+pub enum Purpose { Item, Dump, Found(u64) }
+
+/// The open item dialog. It adds an item when `id` is `.None`.
+pub struct Editor {
+    pub purpose: Purpose = .Item
+    pub id: Option<str>
+    pub title: str
+    pub notes: str = ""
+    pub area: Area
+    pub priority: Priority
+    pub shared: bool = false
+    pub whom: str = ""
+    pub level: Level = .Unset
+}
+
+/// An item the AI found in a dump. Nothing of it is saved before the person adds it.
+pub struct Found {
+    pub words: Editor
+    /// The goal it helps, or empty.
+    pub goal: str
+    /// Whether the AI thinks the family would want to see it.
+    pub hint: bool
+    /// Whether the person chose the priority.
+    pub chosen: bool = false
+}
+
+/// What the server holds about a person besides the items.
+@derive(std.Json)
+pub struct Settings { pub goals: Vec<str>, pub notion: bool = false, pub own_key: bool = false, pub ready: bool = false }
+
+/// The most goals a person can have.
+pub const MAX_GOALS: u64 = 5
+
+/// The longest goal, in bytes. The server takes 200 characters, which is never fewer.
+pub const MAX_GOAL: u64 = 200
+
+/// A request that is not a change to an item. It goes before the queue of changes, and is dropped when it fails.
+priv enum Ask { Settings, Goals(Vec<str>), Key(str), Sort(str), Token(str), Sources, NewSource, Step(MoveStep) }
+
+/// Where a dragged card would land: in the place of another card, or at the end of an area.
+@derive(Eq)
+pub enum Target { Card(str), End(Area) }
+
+/// A card on its way to another place, with the pointer at `x` and `y`.
+pub struct Drag {
+    pub id: str
+    pub x: f32
+    pub y: f32
+    pub target: Option<Target> = .None
+}
+
+/// A rectangle being dragged over the page to select cards. It starts at `from_x` and `from_y` in the part of the page
+/// that scrolls, whose corner is at `left` and `top` of the window, and ends at the pointer, at `x` and `y`.
+pub struct Band {
+    pub from_x: f32
+    pub from_y: f32
+    pub x: f32
+    pub y: f32
+    pub left: f32
+    pub top: f32
+    /// What was selected before and stays so.
+    pub kept: Vec<str> = []
+}
+
+/// What an offer to undo takes back.
+@derive(Copy, Eq)
+pub enum Step { Done, Trashed, PutBack, Shared, Private, Added }
+
+/// An offer to take back the last step. `turn` tells it from the offer before.
+pub struct Undo {
+    pub step: Step
+    pub ids: Vec<str>
+    pub text: str
+    pub turn: u64
+}
+
+/// What a right-click landed on.
+@derive(Eq)
+pub enum Spot { Card(str), Done(str), Trash(str), Page }
+
+/// An open context menu, with its corner at `x` and `y`.
+pub struct Context {
+    pub spot: Spot
+    pub x: f32
+    pub y: f32
+}
+
+/// One line of a context menu. Lines with the same `group` belong together under that name.
+pub struct Choice {
+    pub name: str
+    pub msg: Msg
+    pub group: str = ""
+    /// Whether this is the current value.
+    pub on: bool = false
+    /// Whether a rule goes above it.
+    pub apart: bool = false
+}
+
+/// Which way the arrow keys go from a card.
+@derive(Copy, Eq)
+pub enum Way { Left, Right, Up, Down }
+
+/// What should take the keyboard. `Home` is the quick dump field, unless that would open a phone's keyboard.
+/// `Page` is the list itself, for keys that act on the selection.
+@derive(Eq)
+pub enum Focus { Dump, Home, Page, Find, Title, Notes, Card(str), Choice(u64), Goal(u64) }
+
+pub enum Msg {
+    Draft(str)
+    Filter(str)
+    Show(Shown)
+    ShowList(List)
+    Toggle(Menu)
+    CloseMenu
+    PickArea(Area)
+    PickPriority(Priority)
+    Add
+    /// Adds from the quick dump field itself, which keeps the keyboard also while it is scrolled out of sight.
+    AddTyped
+    Done(str)
+    Reopen(str)
+    /// Takes back the step of `App.undo`.
+    Undo
+    /// Opens the newest of `App.closed` again.
+    Resume
+    /// Throws the newest of `App.closed` away.
+    Discard
+    Forget(u64)
+    /// Opens the dialog for a text to sort, or the review when one waits.
+    Dump
+    ChangeFound(u64)
+    ShareFound(u64, bool)
+    DropFound(u64)
+    AddFound
+    Settings
+    Goal(u64, str)
+    AddGoal
+    RaiseGoal(u64)
+    DropGoal(u64)
+    SaveGoals
+    Key(str)
+    SaveKey
+    DropKey
+    Token(str)
+    SaveToken
+    /// Opens Notion's page of tokens.
+    TokenPage
+    DropToken
+    LoadSources
+    PickSource(u64)
+    /// Shows the next databases in the list, or the first ones again.
+    MoreSources
+    NewSource
+    PickSourceArea(Area)
+    /// Looks at what sending to Notion, or bringing in from it, would change.
+    Look(bool)
+    Carry
+    StopMove
+    New(Area)
+    Edit(str)
+    Title(str)
+    Notes(str)
+    EditArea(Area)
+    EditPriority(Priority)
+    EditLevel(Level)
+    EditShared(bool)
+    EditWhom(str)
+    Shift(bool)
+    Save
+    Delete
+    CloseEditor
+    Lift(Drag)
+    Drop
+    DropBack
+    /// Ends a drag before the pointer lets go. The rest of that press does nothing.
+    Refuse
+    /// Starts or moves the rectangle that selects cards.
+    Sweep(Band)
+    EndSweep
+    /// Adds a card to the selection, or takes it out.
+    Pick(str)
+    /// Selects from the last picked card to this one.
+    PickTo(str)
+    PickAll
+    Unpick
+    Point(Context)
+    /// Takes the line with this number from the open context menu.
+    Choose(u64)
+    Highlight(u64)
+    Walk(str, Way)
+    Rank(str, Priority)
+    Send(str, Area)
+    /// Shows an item to the family, or makes it private.
+    Share(str, bool)
+    /// Says who a shared item is for, by email. Empty means everyone.
+    Assign(str, str)
+    Copy(str)
+    Remove(str)
+    Find
+    Home
+    /// One step back to all cards: clears the filter first, then leaves the area or the done list.
+    Back
+    OnlyPrioritized
+    Help(bool)
+    Retry
+    SignIn
+    /// Asks first when something here has not reached the server.
+    LogOut
+    LeaveNow
+    Stay
+    Resend
+    DropStuck
+    /// Asks before an item of the trash is deleted for good.
+    AskPurge(str)
+    /// Asks before everything in the trash is deleted for good.
+    AskEmpty
+    PurgeNow
+    KeepTrash
+}
+
+/// Everything on screen. Both apps draw it with `draw` and change it with `on`.
+pub struct App {
+    pub store: Store
+    pub draft: str = ""
+    pub filter: str = ""
+    pub shown: Shown = .Cards
+    pub list: List = .Mine
+    pub area: Area = .Do
+    pub priority: Priority = .Open
+    pub only_prioritized: bool = false
+    pub menu: Option<Menu> = .None
+    pub help: bool = false
+    pub editor: Option<Editor> = .None
+    pub drag: Option<Drag> = .None
+    pub refused: bool = false
+    /// The ids of the selected cards. `picked` leaves out the ones that are not on screen.
+    pub selected: Vec<str> = []
+    pub band: Option<Band> = .None
+    pub undo: Option<Undo> = .None
+    /// What the AI found, while the person looks it over.
+    pub found: Vec<Found> = []
+    /// The text `found` came from. It stays until the items are added.
+    pub dump: str = ""
+    pub settings: Option<Settings> = .None
+    /// The goals as typed. They are the server's own while `goals_typed` is off.
+    pub goals: Vec<str> = []
+    pub goals_typed: bool = false
+    /// The key as typed. It is never kept on the device.
+    pub key: str = ""
+    /// What went wrong with the key, shown beside its field.
+    pub key_notice: str = ""
+    /// The Notion token as typed. It is never kept on the device.
+    pub token: str = ""
+    pub sources: Vec<Source> = []
+    pub picked_source: u64 = 0
+    /// The first database the open list shows.
+    pub first_source: u64 = 0
+    /// Where items from a database without categories go.
+    pub source_area: Area = .Do
+    pub move_now: Option<Move> = .None
+    /// What went wrong with Notion, shown beside its controls.
+    pub notion_notice: str = ""
+    priv move_turn: u64 = 0
+    priv wants_token_page: bool = false
+    priv asks: Vec<Ask> = []
+    /// Whether the request in flight is the first of `asks`.
+    priv asked: bool = false
+    /// Dialogs that closed with words no item has, newest last. They stay until they are opened or discarded.
+    pub closed: Vec<Editor> = []
+    pub context: Option<Context> = .None
+    /// The width of the window in points, which the app around this one keeps.
+    pub width: f32 = 0.0
+    /// The part of the bottom of the window that a phone keeps for itself, in points.
+    pub bottom: f32 = 0.0
+    /// Set while the last input came from the keyboard. Nothing moves then.
+    pub still: bool = false
+    /// Set by an app that shows `context` as a menu of the system, so the screen does not draw one.
+    pub native_menu: bool = false
+    /// Set by an app that puts a text view of the system over the notes slot, so the screen does not draw a field.
+    pub native_notes: bool = false
+    /// Set when that text view should take the keyboard, until the app has given it.
+    pub notes_focus: bool = false
+    /// Set while that text view has the keyboard, so the screen marks its box.
+    pub notes_held: bool = false
+    /// Set while a blinking caret is in its dark half. The browser blinks its own.
+    pub caret_off: bool = false
+    /// The field whose words an input method or dictation still composes, as the bits of its id. 0 when none does.
+    /// Those words are not in the field's value yet. The browser hides its own hints.
+    pub composing: u64 = 0
+    /// Text for the clipboard. The app around this one empties it once it is there.
+    pub copy: str = ""
+    priv turn: u64 = 0
+    priv wants_sign_in: bool = false
+    priv wants_log_out: bool = false
+    /// Whether the app asks before a log out that would lose unsent changes.
+    pub leaving: bool = false
+    /// The items of the trash the app asks about before it deletes them for good. Empty when it asks nothing.
+    pub purging: Vec<str> = []
+}
+
+pub fn App.open(device: str) -> App { App { store: Store.open(device) } }
+
+@derive(std.Json)
+priv struct FoundRow { title: str, notes: str = "", area: str = "", level: str = "", priority: str = "", goal: str = "", family: bool = false }
+
+@derive(std.Json)
+priv struct FoundPage { items: Vec<FoundRow> }
+
+@derive(std.Json)
+priv struct GoalsBody { goals: Vec<str> }
+
+@derive(std.Json)
+priv struct KeyBody { key: str }
+
+@derive(std.Json)
+priv struct SortBody { text: str }
+
+/// Whether the AI is sorting now, or about to.
+pub fn App.is_sorting(s: App) -> bool {
+    for ask in s.asks { if ask is .Sort(_) { return true } }
+    false
+}
+
+/// Whether the settings are on their way.
+pub fn App.is_loading_settings(s: App) -> bool {
+    for ask in s.asks { if ask is .Settings { return true } }
+    false
+}
+
+/// The next request to send, or `.None` while one is in flight or nothing waits.
+pub fn App.next_request(mut s: App) -> Option<Request> {
+    if s.asked || s.store.in_flight { return .None }
+    if s.asks.is_empty() || s.store.status is .SignedOut || s.store.account.is_empty() { return s.store.next_request() }
+    // Each step of a move lets the changes made here go first.
+    if s.asks[0] is .Step(_) { if s.store.next_request() is .Some(change) { return .Some(change) } }
+    s.asked = true
+    match s.asks[0] {
+        .Settings => .Some(Request { method: "GET", path: "/api/settings", body: "" })
+        .Goals(goals) => .Some(Request { method: "POST", path: "/api/goals", body: std.json.encode<GoalsBody>(GoalsBody { goals: goals.clone() }) })
+        .Key(key) => .Some(Request { method: "POST", path: "/api/key", body: std.json.encode<KeyBody>(KeyBody { key: key.clone() }) })
+        .Sort(text) => .Some(Request { method: "POST", path: "/api/sort", body: std.json.encode<SortBody>(SortBody { text: text.clone() }) })
+        .Token(token) => .Some(Request { method: "POST", path: "/api/notion/connect", body: std.json.encode<TokenBody>(TokenBody { token: token.clone() }) })
+        .Sources => .Some(Request { method: "GET", path: "/api/notion", body: "" })
+        .NewSource => .Some(Request { method: "POST", path: "/api/notion/new", body: "{}" })
+        .Step(step) => .Some(Request { method: "POST", path: if step.out { "/api/notion/out" } else { "/api/notion/in" }, body: std.json.encode<StepBody>(StepBody { source: step.source.clone(), cursor: step.cursor.clone(), apply: step.apply, area: step.area.clone() }) })
+    }
+}
+
+/// Settles the request in flight. Status 0 means the server was never reached.
+pub fn App.reply(mut s: App, status: u16, body: str) {
+    if !s.asked { s.store.reply(status, body); return }
+    s.asked = false
+    let ask = try { s.asks.remove(0)? } catch { std.NotFound { .. } => return }
+    if status == 401 || status == 403 { s.asks = []; s.store.status = .SignedOut; return }
+    match move ask {
+        .Settings => {
+            let settings = try { std.json.decode<Settings>(body)? } catch { std.json.Bad { .. } => return }
+            if status != 200 { return }
+            if !s.goals_typed { s.goals = settings.goals.clone() }
+            if settings.notion && s.sources.is_empty() && !s.is_loading_sources() { s.asks.push(.Sources) }
+            s.settings = .Some(move settings)
+        }
+        .Goals(sent) => {
+            if status != 204 { s.store.notice = problem(status, body, "Your goals are not saved yet. Try again when you are online."); return }
+            if s.typed_goals() == sent { s.goals_typed = false }
+            if s.settings is .Some(now) { s.settings = .Some(Settings { goals: move sent, notion: now.notion, own_key: now.own_key, ready: now.ready }) }
+        }
+        .Key(key) => {
+            if status != 204 { s.key_notice = problem(status, body, "The key is not saved. Try again when you are online."); return }
+            s.key = ""
+            s.asks.push(.Settings)
+        }
+        .Sort(text) => s.show_found(text, status, body)
+        .Token(token) => {
+            if status != 204 { s.notion_notice = problem(status, body, "Notion can't be reached now. Try again when you are online."); return }
+            s.forget_notion()
+            s.asks.push(.Settings)
+        }
+        .Sources => s.show_sources(status, body)
+        .NewSource => s.show_new_source(status, body)
+        .Step(step) => s.show_step(step, status, body)
+    }
+}
+
+/// What went wrong, in the server's own words when it said any.
+priv fn problem(status: u16, body: str, otherwise: str) -> str {
+    if status < 400 { return otherwise.clone() }
+    try { let r = std.json.decode<Refusal>(body)?; if r.error.is_empty() { otherwise.clone() } else { r.error.clone() } } catch { std.json.Bad { .. } => otherwise.clone() }
+}
+
+priv fn App.show_found(mut s: App, text: str, status: u16, body: str) {
+    let otherwise = "The text could not be sorted. It is still here, so try again when you are online."
+    if status != 200 { s.store.notice = problem(status, body, otherwise); return }
+    let page = try { std.json.decode<FoundPage>(body)? } catch { std.json.Bad { .. } => { s.store.notice = move otherwise; return } }
+    s.found = []
+    for row in page.items {
+        let words = Editor { id: .None, title: row.title.clone(), notes: row.notes.clone(), area: Area.from_wire(row.area) ?? .Do, priority: Priority.from_wire(row.priority) ?? .Open, level: Level.from_wire(row.level) }
+        s.found.push(Found { words: move words, goal: row.goal.clone(), hint: row.family && s.has_family() })
+    }
+    s.dump = text.clone()
+    s.store.notice = ""
+    // The person may have closed the dialog, or typed on, while the text was being sorted.
+    if s.editor is .Some(e) && e.purpose is .Dump {
+        if e.notes == text { s.editor = .None } else { return }
+    }
+    if s.editor is .None { s.shown = .Review }
+}
+
+/// The goals as they are saved: without blank ones.
+priv fn App.typed_goals(s: App) -> Vec<str> {
+    let out: Vec<str> = []
+    for goal in s.goals { if !goal.trim().is_empty() { out.push(goal.trim()) } }
+    out
+}
+
+priv fn App.save_goals(mut s: App) {
+    if !s.goals_typed { return }
+    for goal in s.goals { if goal.trim().len() > MAX_GOAL { s.store.notice = "Keep each goal under $MAX_GOAL characters."; return } }
+    s.store.notice = ""
+    s.asks.push(.Goals(s.typed_goals()))
+}
+
+/// Adds what the AI found. Anything that can't be an item stays in the review, with a notice.
+priv fn App.add_found(mut s: App) {
+    let left: Vec<Found> = []
+    let ids: Vec<str> = []
+    let private: u64 = 0
+    s.store.notice = ""
+    let found = std.mem.replace(mut s.found, [])
+    for f in found {
+        let shared = f.words.shared && s.has_family()
+        let item = f.words.item(named(f.words.title, f.words.notes), shared)
+        if s.store.add_new(item) { ids.push(s.store.last_id()); if !shared { private += 1 } } else { left.push(f.clone()) }
+    }
+    s.found = move left
+    if s.has_family() && !ids.is_empty() { s.list = if private == 0 { .Family } else { .Mine } }
+    if s.found.is_empty() { s.dump = ""; s.shown = .Cards }
+    if !ids.is_empty() { s.offer_undo(ids, .Added) }
+}
+
+/// The item a dialog describes, under the name it is saved with.
+priv fn Editor.item(e: Editor, title: str, shared: bool) -> Item {
+    Item { id: "", title: title.clone(), notes: e.notes.clone(), area: e.area, priority: e.priority, level: e.level, position: 0.0, shared, whom: e.whom.clone() }
+}
+
+/// Whether the person asked to sign in since the last call. The app around this one opens the sign-in page.
+pub fn App.take_sign_in(mut s: App) -> bool {
+    let asked = s.wants_sign_in
+    s.wants_sign_in = false
+    asked
+}
+
+/// Whether the person logged out since the last call. The app around this one ends the session and deletes its files.
+pub fn App.take_log_out(mut s: App) -> bool {
+    let asked = s.wants_log_out
+    s.wants_log_out = false
+    asked
+}
+
+/// The lines of the context menu for `spot`. `Msg.Choose` takes the place of a line in this list.
+pub fn App.choices(s: App, spot: Spot) -> Vec<Choice> {
+    let out: Vec<Choice> = []
+    match spot {
+        .Card(id) => {
+            let .Some(item) = s.store.find(id) else { return out }
+            let group = s.group(id)
+            let n = group.len()
+            if n == 1 { out.push(Choice { name: "Edit", msg: .Edit(id.clone()) }) }
+            out.push(Choice { name: if n == 1 { "Mark done" } else { "Mark $n done" }, msg: .Done(id.clone()) })
+            out.push(Choice { name: if n == 1 { "Copy text" } else { "Copy text of $n" }, msg: .Copy(id.clone()) })
+            let (level, place) = (item.priority, item.area)
+            let (same_level, same_place) = (true, true)
+            for other in group {
+                let .Some(o) = s.store.find(other) else { continue }
+                if o.priority != level { same_level = false }
+                if o.area != place { same_place = false }
+            }
+            for i in 0..priorities().len() {
+                let p = priorities()[i]
+                out.push(Choice { name: if p is .Open { "No priority" } else { p.name() }, msg: .Rank(id.clone(), p), group: "Priority", on: same_level && p == level, apart: i == 0 })
+            }
+            for i in 0..areas().len() {
+                let a = areas()[i]
+                out.push(Choice { name: a.name(), msg: .Send(id.clone(), a), group: "Move to", on: same_place && a == place, apart: i == 0 })
+            }
+            let own = s.own(group).len() == n
+            if s.has_family() {
+                if item.shared {
+                    let same = true
+                    for other in group { if s.store.find(other) is .Some(o) && o.whom != item.whom { same = false } }
+                    let people = s.people()
+                    for i in 0..people.len() {
+                        out.push(Choice { name: s.for_name(people[i]), msg: .Assign(id.clone(), people[i].clone()), group: "For", on: same && people[i] == item.whom, apart: i == 0 })
+                    }
+                }
+                if own { out.push(Choice { name: if item.shared { "Make private" } else { "Share with family" }, msg: .Share(id.clone(), !item.shared), apart: true }) }
+            }
+            if own { out.push(Choice { name: if n == 1 { "Delete" } else { "Delete $n" }, msg: .Remove(id.clone()), apart: !s.has_family() }) }
+        }
+        .Done(id) => {
+            out.push(Choice { name: "Bring back", msg: .Reopen(id.clone()) })
+            out.push(Choice { name: "Copy text", msg: .Copy(id.clone()) })
+        }
+        .Trash(id) => {
+            out.push(Choice { name: "Put back", msg: .Reopen(id.clone()) })
+            out.push(Choice { name: "Copy text", msg: .Copy(id.clone()) })
+            out.push(Choice { name: "Delete for good", msg: .AskPurge(id.clone()), apart: true })
+        }
+        .Page => {
+            out.push(Choice { name: "New item", msg: .New(s.area) })
+            if !s.listed().is_empty() { out.push(Choice { name: "Select all", msg: .PickAll }) }
+            let away = s.shown is .Done || s.shown is .Trash
+            if away { out.push(Choice { name: "See cards", msg: .Show(.Cards), apart: true }) }
+            if !(s.shown is .Done) { out.push(Choice { name: "See done items", msg: .Show(.Done), apart: !away }) }
+            if !(s.shown is .Trash) { out.push(Choice { name: "See trash", msg: .Show(.Trash) }) }
+            out.push(Choice { name: "Prioritized only", msg: .OnlyPrioritized, on: s.only_prioritized })
+        }
+    }
+    out
+}
+
+pub fn App.has_family(s: App) -> bool { !s.store.others.is_empty() }
+
+/// Whether `item` belongs to the list on screen. The trash holds both lists.
+pub fn App.on_list(s: App, item: Item) -> bool {
+    !s.has_family() || s.shown is .Trash || item.shared == (s.list is .Family)
+}
+
+/// Who a shared item can be for: everyone, the person, then the others.
+pub fn App.people(s: App) -> Vec<str> {
+    let out: Vec<str> = ["", s.store.account.clone()]
+    for other in s.store.others { out.push(other.email.clone()) }
+    out
+}
+
+/// `people` in words.
+pub fn App.for_name(s: App, email: str) -> str {
+    if !email.is_empty() { return s.store.name_of(email) }
+    if s.store.others.len() == 1 { "Both of you" } else { "Everyone" }
+}
+
+/// The items of `ids` that this person added. Only they can delete them or change who sees them.
+pub fn App.own(s: App, ids: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for id in ids { if s.store.find(id) is .Some(item) && item.by.is_empty() { out.push(id.clone()) } }
+    out
+}
+
+/// How many open items the list on screen has.
+pub fn App.open_count(s: App) -> u64 {
+    let n: u64 = 0
+    for item in s.store.items { if s.on_list(item) { n += 1 } }
+    n
+}
+
+/// How many open items `list` has.
+pub fn App.count_on(s: App, list: List) -> u64 {
+    let n: u64 = 0
+    for item in s.store.items { if item.shared == (list is .Family) { n += 1 } }
+    n
+}
+
+priv fn has(ids: Vec<str>, id: str) -> bool {
+    for other in ids { if other == id { return true } }
+    false
+}
+
+/// The open items on screen, in the order the page shows them.
+pub fn App.listed(s: App) -> Vec<str> {
+    let out: Vec<str> = []
+    for a in areas() {
+        if !(s.shown is .Cards || (s.shown is .Only(x) && x == a)) { continue }
+        for item in s.store.items { if item.area == a && s.passes(item) { out.push(item.id.clone()) } }
+    }
+    out
+}
+
+pub fn App.is_selected(s: App, id: str) -> bool { has(s.selected, id) }
+
+/// The selected items that are on screen, so nothing happens to an item out of sight.
+pub fn App.picked(s: App) -> Vec<str> {
+    let out: Vec<str> = []
+    if s.selected.is_empty() { return out }
+    for id in s.listed() { if has(s.selected, id) { out.push(id.clone()) } }
+    out
+}
+
+/// What an action on `id` acts on: the whole selection when `id` is in it, or else `id` alone.
+pub fn App.group(s: App, id: str) -> Vec<str> {
+    if s.is_selected(id) {
+        let picked = s.picked()
+        if has(picked, id) { return picked }
+    }
+    [id.clone()]
+}
+
+/// The card or cards being dragged.
+pub fn App.is_held(s: App, id: str) -> bool {
+    let .Some(drag) = s.drag else { return false }
+    drag.id == id || (s.is_selected(drag.id) && s.is_selected(id))
+}
+
+/// Where the keyboard goes after an action that leaves the items in place.
+priv fn after(group: Vec<str>) -> Focus { if group.len() == 1 { .Card(group[0].clone()) } else { .Page } }
+
+/// Where the keyboard goes once `id` has left its place: the card after it, or else the one before.
+priv fn App.beside(s: App, id: str) -> Focus {
+    if s.neighbour(id, true) is .Some(next) { return .Card(next.clone()) }
+    if s.neighbour(id, false) is .Some(previous) { return .Card(previous.clone()) }
+    .Home
+}
+
+/// Where the keyboard goes when the open dialog closes: the card it came from.
+priv fn App.origin(s: App) -> Focus {
+    if s.editor is .Some(e) && e.id is .Some(id) { .Card(id.clone()) } else { .Home }
+}
+
+
+/// The words of an open or done item, for the clipboard.
+priv fn App.words(s: App, id: str) -> str {
+    for item in s.store.items { if item.id == id { return item.words() } }
+    for item in s.store.done { if item.id == id { return item.words() } }
+    for item in s.store.trash { if item.id == id { return item.words() } }
+    ""
+}
+
+priv fn Item.words(item: Item) -> str {
+    if item.notes.is_empty() { item.title.clone() } else if item.has_title() { "${item.title}\n\n${item.notes}" } else { item.notes.clone() }
+}
+
+/// Forgets everything of this person, on screen and in memory.
+priv fn App.log_out(mut s: App) {
+    s.store.forget()
+    s.context = .None
+    s.copy = ""
+    s.found = []
+    s.dump = ""
+    s.settings = .None
+    s.goals = []
+    s.goals_typed = false
+    s.key = ""
+    s.key_notice = ""
+    s.forget_notion()
+    s.asks = []
+    s.asked = false
+    s.draft = ""
+    s.filter = ""
+    s.shown = .Cards
+    s.list = .Mine
+    s.editor = .None
+    s.drag = .None
+    s.selected = []
+    s.band = .None
+    s.undo = .None
+    s.closed = []
+    s.leaving = false
+    s.purging = []
+    s.wants_log_out = true
+}
+
+/// How many changes are on this machine only.
+pub fn App.at_risk(s: App) -> u64 { s.store.waiting() + s.store.stuck.len() + s.closed.len() + (if s.goals_typed { 1 } else { 0 }) + if s.dump.is_empty() { 0 } else { 1 } }
+
+/// The words of one dialog, as text to keep.
+@derive(std.Json)
+priv struct Words { id: str = "", title: str = "", notes: str = "", area: str = "", priority: str = "", shared: bool = false, whom: str = "", level: str = "", dump: bool = false }
+
+priv fn Editor.words(e: Editor) -> Words {
+    let id = match e.id { .Some(id) => id.clone(), .None => "" }
+    Words { id: move id, title: e.title.clone(), notes: e.notes.clone(), area: e.area.wire(), priority: e.priority.wire(), shared: e.shared, whom: e.whom.clone(), level: e.level.wire(), dump: e.purpose is .Dump }
+}
+
+priv fn Words.editor(w: Words) -> Option<Editor> {
+    let .Some(area) = Area.from_wire(w.area) else { return .None }
+    let .Some(priority) = Priority.from_wire(w.priority) else { return .None }
+    let id = if w.id.is_empty() { Option<str>.None } else { Option.Some(w.id.clone()) }
+    .Some(Editor { purpose: if w.dump { .Dump } else { .Item }, id: move id, title: w.title.clone(), notes: w.notes.clone(), area, priority, shared: w.shared, whom: w.whom.clone(), level: Level.from_wire(w.level) })
+}
+
+/// What was typed but not saved, next to the store's own unsent changes.
+@derive(std.Json)
+priv struct Typed { store: str, draft: str = "", id: str = "", title: str = "", notes: str = "", area: str = "", priority: str = "", shared: bool = false, whom: str = "", level: str = "", dump: bool = false, closed: Vec<Words> = [], goals: Option<Vec<str>> = .None }
+
+/// Everything that only this machine has, as text to keep until the next run. Empty when there is nothing.
+pub fn App.kept(s: App) -> str {
+    let kept = Typed { store: s.store.unsent(), draft: s.draft.clone() }
+    if s.editor is .Some(e) {
+        let w = e.words()
+        kept.id = w.id.clone()
+        kept.title = w.title.clone()
+        kept.notes = w.notes.clone()
+        kept.area = w.area.clone()
+        kept.priority = w.priority.clone()
+        kept.shared = w.shared
+        kept.whom = w.whom.clone()
+        kept.level = w.level.clone()
+        kept.dump = w.dump
+    }
+    for e in s.closed { kept.closed.push(e.words()) }
+    // A review is made again from its text, so only the text is kept.
+    if !s.dump.is_empty() { kept.closed.push(dump_of(s.dump).words()) }
+    if s.goals_typed { kept.goals = .Some(s.goals.clone()) }
+    let empty = kept.store.is_empty() && kept.draft.is_empty() && kept.title.is_empty() && kept.notes.is_empty() && kept.closed.is_empty() && kept.goals is .None
+    if empty { "" } else { std.json.encode<Typed>(kept) }
+}
+
+/// Takes back what `kept` wrote, also when an older version wrote it. Returns `false` when it can't be read.
+/// It runs once for each browser tab that is gone, so words that find their place taken go to `closed`.
+pub fn App.restore(mut s: App, text: str) -> bool {
+    let kept = try { std.json.decode<Typed>(text)? } catch { std.json.Bad { .. } => return s.store.restore(text) }
+    for w in kept.closed { if w.editor() is .Some(e) { s.closed.push(move e) } }
+    if kept.goals is .Some(goals) && !s.goals_typed { s.goals = goals.clone(); s.goals_typed = true }
+    if s.draft.is_empty() {
+        s.draft = kept.draft.clone()
+    } else if !kept.draft.is_empty() && kept.draft != s.draft {
+        s.closed.push(Editor { id: .None, title: kept.draft.clone(), area: s.area, priority: .Open })
+    }
+    let open = Words { id: kept.id.clone(), title: kept.title.clone(), notes: kept.notes.clone(), area: kept.area.clone(), priority: kept.priority.clone(), shared: kept.shared, whom: kept.whom.clone(), level: kept.level.clone(), dump: kept.dump }
+    if open.editor() is .Some(e) {
+        if s.editor is .None { s.editor = .Some(move e) } else if !e.title.is_empty() || !e.notes.is_empty() { s.closed.push(move e) }
+    }
+    kept.store.is_empty() || s.store.restore(kept.store)
+}
+
+/// The dialog for a text to sort.
+priv fn dump_of(text: str) -> Editor { Editor { purpose: .Dump, id: .None, title: "", notes: text.clone(), area: .Do, priority: .Open } }
+
+pub fn Level.name(level: Level) -> str {
+    match level { .Unset => "No level", .Easy => "Easy", .Normal => "Normal", .Hard => "Hard" }
+}
+
+pub fn Area.name(a: Area) -> str {
+    match a { .Do => "Do", .Buy => "Buy", .Routine => "Routine", .Dont => "Don't", .Idea => "Idea", .Journal => "Journal" }
+}
+
+pub fn Priority.name(p: Priority) -> str {
+    match p { .Open => "Open", .Low => "Low", .Medium => "Medium", .High => "High" }
+}
+
+/// Whether `item` is on the list on screen and passes the filter text and the "Prioritized only" switch.
+pub fn App.passes(s: App, item: Item) -> bool {
+    if !s.on_list(item) { return false }
+    if s.only_prioritized && item.priority is .Open { return false }
+    let wanted = s.filter.trim()
+    wanted.is_empty() || std.text.lower("${item.title}\n${item.notes}").contains(std.text.lower(wanted))
+}
+
+pub fn App.count_in(s: App, area: Area) -> u64 {
+    let n: u64 = 0
+    for item in s.store.items { if item.area == area && s.on_list(item) { n += 1 } }
+    n
+}
+
+pub fn App.count_at(s: App, priority: Priority) -> u64 {
+    let n: u64 = 0
+    for item in s.store.items { if item.priority == priority && s.on_list(item) { n += 1 } }
+    n
+}
+
+/// The nearest open item of the same area and list before or after `id`.
+pub fn App.neighbour(s: App, id: str, later: bool) -> Option<str> {
+    let .Some(item) = s.store.find(id) else { return .None }
+    let previous: Option<str> = .None
+    let passed = false
+    for other in s.store.items {
+        if other.area != item.area || other.shared != item.shared { continue }
+        if passed { return .Some(other.id.clone()) }
+        if other.id == id {
+            if !later { return previous }
+            passed = true
+            continue
+        }
+        previous = .Some(other.id.clone())
+    }
+    .None
+}
+
+/// Whether the dragged card would land after `id` and not before it: it takes the place of the card it is dropped on.
+pub fn App.lands_after(s: App, id: str) -> bool {
+    let .Some(drag) = s.drag else { return false }
+    let .Some(moved) = s.store.find(drag.id) else { return false }
+    let .Some(there) = s.store.find(id) else { return false }
+    moved.area == there.area && moved.position <= there.position
+}
+
+priv fn App.drop_card(mut s: App) {
+    let .Some(drag) = s.drag else { return }
+    let .Some(target) = drag.target.clone() else { return }
+    let group = s.group(drag.id)
+    match target {
+        .End(area) => for id in group { s.store.place(id, area, .None) }
+        .Card(other) => {
+            let .Some(there) = s.store.find(other) else { return }
+            if has(group, other) { return }
+            let before = Option.Some(other.clone())
+            if s.lands_after(other) {
+                before = s.neighbour(other, true)
+                loop {
+                    let .Some(next) = before else { break }
+                    if !has(group, next) { break }
+                    before = s.neighbour(next, true)
+                }
+            }
+            for id in group { s.store.place(id, there.area, before) }
+        }
+    }
+}
+
+priv fn App.offer_undo(mut s: App, ids: Vec<str>, step: Step) {
+    let .Some(item) = s.store.find(ids[0]) else { return }
+    let what = match step { .Done => "Done", .Trashed => "Moved to Trash", .PutBack => "Put back in ${item.area.name()}", .Shared => "Shared with family", .Private => "Only you see it now", .Added => "Added" }
+    s.turn += 1
+    s.undo = .Some(Undo { step, ids: ids.clone(), text: if ids.len() == 1 { "$what: ${item.title}" } else { "$what: ${ids.len()} items" }, turn: s.turn })
+}
+
+/// Whether the open dialog holds words that no item has.
+priv fn App.has_typed(s: App) -> bool {
+    let .Some(e) = s.editor else { return false }
+    if e.purpose is .Found(n) { return n < s.found.len() && (s.found[n].words.title != e.title || s.found[n].words.notes != e.notes) }
+    let .Some(id) = e.id else { return !e.title.trim().is_empty() || !e.notes.trim().is_empty() }
+    let .Some(item) = s.store.find(id) else { return true }
+    (if item.has_title() { item.title.clone() } else { "" }) != e.title || item.notes != e.notes
+}
+
+/// Closes the dialog. Words that no item has go to `closed`.
+priv fn App.set_aside(mut s: App) {
+    let typed = s.has_typed()
+    if s.take_editor() is .Some(e) && typed {
+        if e.purpose is .Found(_) { e.purpose = .Item }
+        s.closed.push(move e)
+    }
+}
+
+priv fn App.take_closed(mut s: App) -> Option<Editor> { try { .Some(s.closed.pop()?) } catch { std.NotFound { .. } => .None } }
+
+priv fn App.take_editor(mut s: App) -> Option<Editor> { std.mem.replace(mut s.editor, .None) }
+
+/// The longest name `named` makes out of notes, in bytes.
+priv const NAME: u64 = 60
+
+/// The title, or the start of the notes when there is none, so an entry needs no name of its own.
+priv fn named(title: str, notes: str) -> str {
+    if !title.trim().is_empty() || notes.trim().is_empty() { return title.clone() }
+    let first = notes.trim().split("\n")[0].clone()
+    let name = ""
+    for word in first.split(" ") {
+        if !name.is_empty() && name.len() + word.len() >= NAME { return "$name..." }
+        name = if name.is_empty() { "$word" } else { "$name $word" }
+    }
+    name
+}
+
+/// Whether the title says more than the notes. A journal entry without one is named after its first words.
+pub fn Item.has_title(item: Item) -> bool {
+    !(item.area is .Journal && !item.notes.is_empty() && item.title == named("", item.notes))
+}
+
+/// Saves the level of the item of the open dialog, who sees it and who it is for.
+priv fn App.save_rest(mut s: App, id: str) -> bool {
+    let .Some(e) = s.editor else { return true }
+    let level = e.level
+    s.store.weigh(id, level)
+    let (shared, whom) = (e.shared, e.whom.clone())
+    let .Some(item) = s.store.find(id) else { return true }
+    if item.shared != shared { s.share([id.clone()], shared) }
+    s.store.assign(id, whom)
+    true
+}
+
+/// Changes who sees the items this person added, and offers to undo it.
+priv fn App.share(mut s: App, ids: Vec<str>, shared: bool) {
+    let own = s.own(ids)
+    if own.is_empty() { return }
+    s.offer_undo(own, if shared { Step.Shared } else { Step.Private })
+    for id in own { s.store.share(id, shared) }
+}
+
+/// Saves the open dialog. It stays open, with a notice, when the title can't be saved.
+priv fn App.save(mut s: App) {
+    let .Some(e) = s.editor else { return }
+    if e.purpose is .Dump {
+        if e.notes.trim().is_empty() { s.store.notice = "Write something first."; return }
+        s.store.notice = ""
+        if !s.is_sorting() { s.asks.push(.Sort(e.notes.clone())) }
+        return
+    }
+    let notes = e.notes.clone()
+    let title = named(e.title, notes)
+    if title.trim().is_empty() {
+        s.store.notice = "Give the item a name first."
+        return
+    }
+    if e.purpose is .Found(n) {
+        if s.take_editor() is .Some(now) && n < s.found.len() {
+            if s.found[n].words.priority != now.priority { s.found[n].chosen = true }
+            now.title = move title
+            s.found[n].words = move now
+            s.found[n].words.purpose = .Item
+        }
+        s.store.notice = ""
+        return
+    }
+    let (area, priority) = (e.area, e.priority)
+    let fresh = e.item(title, e.shared && s.has_family())
+    let saved = match e.id {
+        // The item can be done or deleted elsewhere while its dialog is open. Its words then become a new item.
+        .Some(id) => { let at = id.clone(); if s.store.find(at) is .Some(_) { s.store.edit(at, title, notes, area, priority) && s.save_rest(at) } else { s.store.add_with(title, notes, area, priority) } }
+        .None => {
+            let added = s.store.add_new(fresh)
+            if added && s.has_family() { s.list = if fresh.shared { .Family } else { .Mine } }
+            added
+        }
+    }
+    if saved { s.editor = .None; s.store.notice = "" }
+}
+
+/// Takes what an action on `id` acts on off the list, as done or else as deleted, and offers to undo it.
+/// Returns where the keyboard goes.
+priv fn App.take_away(mut s: App, id: str, done: bool) -> Focus {
+    let group = if done { s.group(id) } else { s.own(s.group(id)) }
+    if group.is_empty() {
+        s.store.notice = "Only the person who added it can delete it. You can mark it done."
+        return .Page
+    }
+    let next: Focus = if group.len() == 1 { s.beside(id) } else { .Page }
+    s.offer_undo(group, if done { Step.Done } else { Step.Trashed })
+    for one in group { if done { s.store.done(one) } else { s.store.delete(one) } }
+    s.selected = []
+    next
+}
+
+priv fn App.add_draft(mut s: App) {
+    if !s.store.add(s.draft, s.area, s.priority) { return }
+    s.draft = ""
+    s.priority = .Open
+    s.list = .Mine
+    s.store.notice = ""
+}
+
+/// Applies one message. Returns the field that should take the keyboard, if any.
+pub fn App.apply(mut s: App, move msg: Msg) -> Option<Focus> {
+    if msg is .Forget(turn) {
+        if s.undo is .Some(u) && u.turn == turn { s.undo = .None }
+        return .None
+    }
+    if msg is .Highlight(n) { return .Some(.Choice(n)) }
+    if !(msg is .Toggle(_)) { s.menu = .None }
+    let context = std.mem.replace(mut s.context, .None)
+    match move msg {
+        .Forget(_) => {}
+        .Highlight(_) => {}
+        .Draft(text) => s.draft = move text
+        .Filter(text) => s.filter = move text
+        .Show(shown) => {
+            if s.shown is .Settings { s.save_goals() }
+            s.shown = shown
+            if shown is .Only(a) { s.area = a }
+        }
+        .ShowList(list) => {
+            s.list = list
+            s.selected = []
+            if !(s.shown is .Only(_) || s.shown is .Done) { s.shown = .Cards }
+        }
+        .Toggle(menu) => s.menu = if s.menu is .Some(open) && open == menu { .None } else { .Some(menu) }
+        .CloseMenu => { if context is .Some(c) { return .Some(if c.spot is .Card(id) { .Card(id.clone()) } else { .Home }) } }
+        .Point(at) => { if at.spot is .Card(id) && !s.is_selected(id) { s.selected = [] }; s.context = .Some(move at); return .Some(.Choice(0)) }
+        .Choose(n) => {
+            let .Some(c) = context else { return .None }
+            let choices = s.choices(c.spot)
+            if n < choices.len() { return s.apply(choices[n].msg.clone()) }
+        }
+        .Walk(_, _) => {}
+        .Sweep(band) => {
+            if s.band is .None { s.selected = band.kept.clone() }
+            s.band = .Some(move band)
+        }
+        .EndSweep => s.band = .None
+        .Pick(id) => {
+            let had = s.is_selected(id)
+            let kept: Vec<str> = []
+            for other in s.selected { if other != id { kept.push(other.clone()) } }
+            if !had { kept.push(id.clone()) }
+            s.selected = move kept
+            return .Some(.Page)
+        }
+        .PickTo(id) => {
+            let listed = s.listed()
+            let from = if s.selected.is_empty() || !has(listed, s.selected[s.selected.len() - 1]) { id.clone() } else { s.selected[s.selected.len() - 1].clone() }
+            let run: Vec<str> = []
+            let inside = false
+            for other in listed {
+                let end = other == from || other == id
+                if inside || end { run.push(other.clone()) }
+                if end && from != id { inside = !inside }
+            }
+            // The card the run starts from stays last, so the next run starts there too.
+            s.selected = []
+            for other in run { if other != from { s.selected.push(other.clone()) } }
+            if has(run, from) { s.selected.push(move from) }
+            return .Some(.Page)
+        }
+        .PickAll => { s.selected = s.listed(); return .Some(.Page) }
+        .Unpick => { s.selected = []; s.band = .None }
+        .Rank(id, priority) => {
+            let group = s.group(id)
+            for one in group {
+                let .Some(item) = s.store.find(one) else { continue }
+                let _ = s.store.edit(one, item.title, item.notes, item.area, priority)
+            }
+            return .Some(after(group))
+        }
+        .Send(id, area) => {
+            let group = s.group(id)
+            for one in group {
+                let .Some(item) = s.store.find(one) else { continue }
+                if item.area != area { s.store.place(one, area, .None) }
+            }
+            return .Some(after(group))
+        }
+        .Share(id, shared) => {
+            s.share(s.group(id), shared)
+            s.selected = []
+            return .Some(.Page)
+        }
+        .Assign(id, whom) => {
+            let group = s.group(id)
+            for one in group { s.store.assign(one, whom) }
+            return .Some(after(group))
+        }
+        .Copy(id) => {
+            let group = s.group(id)
+            let text = ""
+            for one in group { text = if text.is_empty() { s.words(one) } else { "$text\n\n${s.words(one)}" } }
+            s.copy = move text
+            return .Some(after(group))
+        }
+        .Remove(id) => return .Some(s.take_away(id, false))
+        .Find => return .Some(.Find)
+        .Home => return .Some(.Home)
+        .Back => {
+            if s.shown is .Settings { s.save_goals() }
+            if s.filter.is_empty() || s.shown is .Settings || s.shown is .Review { s.shown = .Cards } else { s.filter = "" }
+        }
+        .Dump => {
+            if !s.found.is_empty() { s.shown = .Review; return .None }
+            s.set_aside()
+            s.store.notice = ""
+            s.editor = .Some(dump_of(s.dump))
+            if s.settings is .None && !s.is_loading_settings() { s.asks.push(.Settings) }
+            return .Some(.Notes)
+        }
+        .ChangeFound(n) => {
+            if n >= s.found.len() { return .None }
+            s.set_aside()
+            s.store.notice = ""
+            let words = s.found[n].words.clone()
+            words.purpose = .Found(n)
+            s.editor = .Some(move words)
+            return .Some(.Title)
+        }
+        .ShareFound(n, shared) => { if n < s.found.len() { s.found[n].words.shared = shared; if !shared { s.found[n].words.whom = "" } } }
+        .DropFound(n) => {
+            if n < s.found.len() { let _ = (try s.found.remove(n)).is_ok() }
+            if s.found.is_empty() { s.dump = ""; s.shown = .Cards }
+        }
+        .AddFound => { s.add_found(); return .Some(.Page) }
+        .Settings => {
+            s.set_aside()
+            s.store.notice = ""
+            s.key_notice = ""
+            s.shown = .Settings
+            if !s.is_loading_settings() { s.asks.push(.Settings) }
+        }
+        .Goal(n, text) => { if n < s.goals.len() { s.goals[n] = move text; s.goals_typed = true } }
+        .AddGoal => { if s.goals.len() < MAX_GOALS { s.goals.push(""); return .Some(.Goal(s.goals.len() - 1)) } }
+        .RaiseGoal(n) => {
+            if n == 0 || n >= s.goals.len() { return .None }
+            let above = s.goals[n - 1].clone()
+            s.goals[n - 1] = s.goals[n].clone()
+            s.goals[n] = move above
+            s.goals_typed = true
+        }
+        .DropGoal(n) => { if n < s.goals.len() { let _ = (try s.goals.remove(n)).is_ok(); s.goals_typed = true } }
+        .SaveGoals => s.save_goals()
+        .Key(text) => s.key = move text
+        .SaveKey => { if !s.key.trim().is_empty() { s.key_notice = ""; s.asks.push(.Key(s.key.trim())) } }
+        .DropKey => { s.key_notice = ""; s.asks.push(.Key("")) }
+        .Token(text) => s.token = move text
+        .SaveToken => { if !s.token.trim().is_empty() && !s.is_connecting() { s.notion_notice = ""; s.asks.push(.Token(s.token.trim())) } }
+        .TokenPage => s.wants_token_page = true
+        .DropToken => { s.stop_move(); s.notion_notice = ""; s.asks.push(.Token("")) }
+        .LoadSources => { if !s.is_loading_sources() { s.notion_notice = ""; s.asks.push(.Sources) } }
+        .PickSource(n) => s.pick_source(n)
+        .MoreSources => { s.first_source = if s.first_source + SOURCES_SHOWN < s.sources.len() { s.first_source + SOURCES_SHOWN } else { 0 }; s.menu = .Some(.Source) }
+        .NewSource => { if !s.is_loading_sources() { s.notion_notice = ""; s.asks.push(.NewSource) } }
+        .PickSourceArea(area) => { s.source_area = area; s.move_now = .None }
+        .Look(out) => s.look(out)
+        .Carry => s.carry()
+        .StopMove => s.stop_move()
+        .PickArea(area) => s.area = area
+        .PickPriority(priority) => s.priority = priority
+        .Add => { s.add_draft(); return .Some(.Dump) }
+        .AddTyped => s.add_draft()
+        .Done(id) => return .Some(s.take_away(id, true))
+        .Undo => {
+            let .Some(u) = std.mem.replace(mut s.undo, .None) else { return .None }
+            if u.step is .PutBack || u.step is .Added {
+                for id in u.ids { s.store.delete(id) }
+                return .Some(.Page)
+            }
+            if u.step is .Shared || u.step is .Private {
+                for id in u.ids { s.store.share(id, u.step is .Private) }
+                return .Some(.Page)
+            }
+            for id in u.ids { s.store.reopen(id) }
+            return .Some(after(u.ids))
+        }
+        .Reopen(id) => {
+            s.undo = .None
+            let trashed = s.store.in_trash(id)
+            s.store.reopen(id)
+            if trashed { s.offer_undo([id.clone()], .PutBack) }
+            return .Some(if s.shown is .Trash { Focus.Page } else { Focus.Card(id.clone()) })
+        }
+        .Resume => {
+            s.set_aside()
+            if s.take_closed() is .Some(e) {
+                let journal = e.area is .Journal
+                s.editor = .Some(move e)
+                return .Some(if journal { Focus.Notes } else { Focus.Title })
+            }
+        }
+        .Discard => { let _ = s.take_closed(); return .Some(.Home) }
+        .New(area) => {
+            s.set_aside()
+            s.store.notice = ""
+            s.editor = .Some(Editor { id: .None, title: "", area, priority: .Open, shared: s.has_family() && s.list is .Family })
+            return .Some(if area is .Journal { Focus.Notes } else { Focus.Title })
+        }
+        .Edit(id) => {
+            let .Some(item) = s.store.find(id) else { return .None }
+            s.set_aside()
+            s.selected = []
+            s.store.notice = ""
+            s.editor = .Some(Editor { id: .Some(item.id.clone()), title: if item.has_title() { item.title.clone() } else { "" }, notes: item.notes.clone(), area: item.area, priority: item.priority, shared: item.shared, whom: item.whom.clone(), level: item.level })
+            return .Some(if item.area is .Journal { Focus.Notes } else { Focus.Title })
+        }
+        .Title(text) => { if s.take_editor() is .Some(e) { e.title = move text; s.editor = .Some(move e) } }
+        .Notes(text) => { if s.take_editor() is .Some(e) { e.notes = move text; s.editor = .Some(move e) } }
+        .EditArea(area) => { if s.take_editor() is .Some(e) { e.area = area; s.editor = .Some(move e) } }
+        .EditPriority(priority) => { if s.take_editor() is .Some(e) { e.priority = priority; s.editor = .Some(move e) } }
+        .EditLevel(level) => { if s.take_editor() is .Some(e) { e.level = level; s.editor = .Some(move e) } }
+        .EditShared(shared) => { if s.take_editor() is .Some(e) { e.shared = shared; if !shared { e.whom = "" }; s.editor = .Some(move e) } }
+        .EditWhom(whom) => { if s.take_editor() is .Some(e) { e.whom = move whom; s.editor = .Some(move e) } }
+        .Shift(later) => {
+            let .Some(e) = s.editor else { return .None }
+            let .Some(id) = e.id else { return .None }
+            let at = id.clone()
+            let .Some(next) = s.neighbour(at, later) else { return .None }
+            let .Some(item) = s.store.find(at) else { return .None }
+            let before = if later { s.neighbour(next, true) } else { Option.Some(next.clone()) }
+            s.store.place(at, item.area, before)
+        }
+        .Save => {
+            let from = s.origin()
+            s.save()
+            if s.editor is .None { return .Some(move from) }
+        }
+        .Delete => {
+            let .Some(e) = s.editor else { return .None }
+            let .Some(id) = e.id else { return .None }
+            let at = id.clone()
+            let next = s.take_away(at, false)
+            s.editor = .None
+            return .Some(move next)
+        }
+        .CloseEditor => {
+            let from = s.origin()
+            s.set_aside()
+            s.store.notice = ""
+            return .Some(move from)
+        }
+        .Lift(drag) => { if !s.is_selected(drag.id) { s.selected = [] }; s.drag = .Some(move drag) }
+        .Drop => { s.drop_card(); s.drag = .None }
+        .DropBack => { s.drag = .None; s.refused = false }
+        .Refuse => { s.drag = .None; s.refused = true }
+        .OnlyPrioritized => s.only_prioritized = !s.only_prioritized
+        .Help(open) => s.help = open
+        .Retry => s.store.retry()
+        .SignIn => s.wants_sign_in = true
+        .LogOut => { if s.at_risk() > 0 { s.leaving = true } else { s.log_out() } }
+        .LeaveNow => s.log_out()
+        .Stay => s.leaving = false
+        .Resend => s.store.resend()
+        .DropStuck => s.store.stuck = []
+        .AskPurge(id) => s.purging = [move id]
+        .AskEmpty => { s.purging = []; for item in s.store.trash { s.purging.push(item.id.clone()) } }
+        .PurgeNow => {
+            s.undo = .None
+            for id in std.mem.replace(mut s.purging, []) { s.store.purge(id) }
+        }
+        .KeepTrash => s.purging = []
+    }
+    .None
+}

@@ -1,0 +1,146 @@
+@font-face {
+  font-family: LifeIcons;
+  src: url(/fonts/icons.woff2);
+}
+@font-face {
+  font-family: LifeTitle;
+  src: url(/fonts/title.woff2);
+  font-weight: 600;
+}
+@font-face {
+  font-family: LifeText;
+  src: url(/fonts/text.woff2);
+}
+@font-face {
+  font-family: LifeStrong;
+  src: url(/fonts/strong.woff2);
+  font-weight: 600;
+}
+@font-face {
+  font-family: LifeCode;
+  src: url(/fonts/code.woff2);
+}
+
+html,
+body {
+  margin: 0;
+  overscroll-behavior: none;
+  height: 100%;
+  background: #121315;
+  color-scheme: dark;
+  -webkit-tap-highlight-color: transparent;
+  -webkit-text-size-adjust: 100%;
+}
+/* The page draws down to the bottom edge. main.ts tells it how much of that edge the phone keeps for itself. */
+body {
+  box-sizing: border-box;
+  height: 100dvh;
+  padding: env(safe-area-inset-top) env(safe-area-inset-right) 0
+    env(safe-area-inset-left);
+}
+#edge {
+  position: fixed;
+  visibility: hidden;
+  height: env(safe-area-inset-bottom);
+}
+#surface {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  outline: none;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+  touch-action: none;
+}
+canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+#status {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+#error {
+  position: fixed;
+  inset: auto 16px 16px;
+  color: #fca5a5;
+  font: 14px system-ui;
+}
+
+/* The browser draws the text and caret of a field, so its type and padding repeat packages/screen/view.blood. */
+#access input[aria-label^="Quick"] {
+  padding: 0 8px;
+  font:
+    14px LifeText,
+    system-ui;
+  color: #ededf0;
+  caret-color: #f59e0b;
+}
+#access input[aria-label^="Filter"] {
+  padding: 0 10px 0 33px;
+  font:
+    13px LifeText,
+    system-ui;
+  color: #ededf0;
+  caret-color: #f59e0b;
+}
+#access input[aria-label^="Goal"],
+#access input[aria-label^="DeepSeek"],
+#access input[aria-label^="Notion"] {
+  padding: 0 12px;
+  font:
+    16px LifeText,
+    system-ui;
+  color: #ededf0;
+  caret-color: #f59e0b;
+}
+#access input[aria-label^="DeepSeek"],
+#access input[aria-label^="Notion"] {
+  -webkit-text-security: disc;
+}
+#access-overlay textarea {
+  position: absolute;
+  top: 0;
+  left: 0;
+  margin: 0;
+  box-sizing: border-box;
+  padding: 10px 12px;
+  border: 0;
+  outline: none;
+  background: transparent;
+  font:
+    16px/24px LifeText,
+    system-ui;
+  color: #ededf0;
+  caret-color: #f59e0b;
+  resize: none;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  pointer-events: auto;
+  touch-action: pan-y;
+  user-select: text;
+  -webkit-user-select: text;
+}
+@media (max-width: 999px) {
+  #access input[aria-label] {
+    font-size: 16px;
+  }
+}
+
+/* Blood gives each part of the page that takes a right-click a button of its own. It has no name and does nothing. The page's own button shows, without an outline, while it has the keyboard. */
+:is(#access, #access-overlay) button[aria-label=""] {
+  visibility: hidden;
+}
+
+/* Fields are real inputs above the canvas. While a menu is open they let clicks through, so they do not take a click meant for a menu item drawn over them. */
+#surface:has(#access-overlay button) #access input {
+  pointer-events: none;
+}

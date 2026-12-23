@@ -1,0 +1,404 @@
+namespace life.store_tests
+
+const ONE: str = "{\"items\":[{\"id\":\"server-1\",\"title\":\"Return the library books\",\"area\":\"do\",\"priority\":\"low\",\"position\":5000}],\"done\":[{\"id\":\"server-9\",\"title\":\"Call the bank\",\"area\":\"do\",\"priority\":\"open\",\"position\":4000}],\"cleared_today\":1}"
+
+priv fn loaded() -> life.Store {
+    let s = life.Store.open("device-a")
+    let _ = s.next_request()
+    s.reply(200, ONE)
+    s
+}
+
+priv fn path_of(move r: Option<life.Request>) -> str {
+    match move r { .Some(q) => "${q.method} ${q.path}", .None => "none" }
+}
+
+test "a load shows the server's items and today's count" {
+    let s = life.Store.open("device-a")
+    assert path_of(s.next_request()) == "GET /api/items"
+    assert path_of(s.next_request()) == "none"
+    s.reply(200, ONE)
+    assert s.items.len() == 1
+    assert s.items[0].title == "Return the library books"
+    assert s.items[0].priority is .Low
+    assert s.cleared == 1
+    assert s.done[0].title == "Call the bank"
+    assert s.status is .Synced
+}
+
+test "an added item shows at once and is sent with its area and priority" {
+    let s = loaded()
+    assert !s.add("   ", .Buy, .Open)
+    assert s.add("  Coffee \"filters\"  ", .Buy, .Medium)
+    assert s.items.len() == 2
+    assert s.status is .Saving
+    let .Some(r) = s.next_request() else { assert false; return }
+    assert r.path == "/api/items"
+    assert r.body == "{\"id\":\"device-a-1\",\"title\":\"Coffee \\\"filters\\\"\",\"notes\":\"\",\"area\":\"buy\",\"priority\":\"medium\",\"position\":6000.0,\"shared\":false,\"by\":\"\",\"whom\":\"\",\"level\":\"\"}"
+    s.reply(204, "")
+    assert s.status is .Synced
+}
+
+test "a failed request stays first in the queue until a retry" {
+    let s = loaded()
+    assert s.add("Walk", .Routine, .Open)
+    s.done("server-1")
+    let _ = s.next_request()
+    s.reply(0, "")
+    assert s.status is .Offline
+    assert s.waiting() == 2
+    assert path_of(s.next_request()) == "none"
+    s.retry()
+    assert path_of(s.next_request()) == "POST /api/items"
+    s.reply(204, "")
+    assert path_of(s.next_request()) == "PATCH /api/items/server-1"
+}
+
+test "a reload keeps the changes that are still waiting" {
+    let s = loaded()
+    s.reload()
+    let _ = s.next_request()
+    assert s.add("Walk", .Routine, .Open)
+    s.done("server-1")
+    s.reply(200, ONE)
+    assert s.items.len() == 1
+    assert s.items[0].title == "Walk"
+    assert s.cleared == 2
+    assert s.waiting() == 2
+}
+
+test "a refused change is dropped and the list is read again" {
+    let s = loaded()
+    assert s.add("Walk", .Routine, .Open)
+    let _ = s.next_request()
+    s.reply(400, "{\"error\":\"no\"}")
+    assert !s.notice.is_empty()
+    assert path_of(s.next_request()) == "GET /api/items"
+    s.reply(200, ONE)
+    assert s.items.len() == 1
+    assert s.status is .Synced
+}
+
+test "an expired sign-in keeps every change" {
+    let s = loaded()
+    assert s.add("Walk", .Routine, .Open)
+    let _ = s.next_request()
+    s.reply(401, "")
+    assert s.status is .SignedOut
+    assert s.waiting() == 1
+    s.retry()
+    assert path_of(s.next_request()) == "GET /api/items"
+    s.reply(200, ONE)
+    assert path_of(s.next_request()) == "POST /api/items"
+}
+
+test "a page that is not JSON never empties the list" {
+    let s = loaded()
+    s.reload()
+    let _ = s.next_request()
+    s.reply(200, "<html>Sign in</html>")
+    assert s.items.len() == 1
+    assert s.status is .Offline
+}
+
+test "changes that never reached the server come back in the next run, in order" {
+    let s = loaded()
+    assert s.unsent().is_empty()
+    assert s.add("Coffee \"filters\"", .Buy, .High)
+    s.done("server-1")
+    let _ = s.next_request()
+    s.reply(401, "")
+
+    let next = life.Store.open("device-b")
+    assert next.restore(s.unsent())
+    assert next.waiting() == 2
+    assert next.items[0].title == "Coffee \"filters\""
+    assert path_of(next.next_request()) == "GET /api/items"
+    next.reply(200, ONE)
+    assert next.items.len() == 1
+    assert next.items[0].priority is .High
+    let .Some(r) = next.next_request() else { assert false; return }
+    assert r.body.contains("\"id\":\"device-a-1\"")
+    next.reply(204, "")
+    assert path_of(next.next_request()) == "PATCH /api/items/server-1"
+    next.reply(204, "")
+    assert next.unsent().is_empty()
+}
+
+test "text that is not a saved queue is ignored" {
+    let s = loaded()
+    assert !s.restore("not json")
+    assert s.waiting() == 0
+    assert s.items.len() == 1
+}
+
+const THREE: str = "{\"items\":[{\"id\":\"item-a\",\"title\":\"A\",\"area\":\"do\",\"priority\":\"open\",\"position\":10},{\"id\":\"item-x\",\"title\":\"X\",\"area\":\"buy\",\"priority\":\"open\",\"position\":15},{\"id\":\"item-b\",\"title\":\"B\",\"area\":\"do\",\"priority\":\"open\",\"position\":20},{\"id\":\"item-c\",\"title\":\"C\",\"area\":\"do\",\"priority\":\"open\",\"position\":30}],\"cleared_today\":0}"
+
+priv fn three() -> life.Store {
+    let s = life.Store.open("device-a")
+    let _ = s.next_request()
+    s.reply(200, THREE)
+    s
+}
+
+priv fn titles(s: life.Store, area: life.Area) -> str {
+    let text = ""
+    for item in s.items { if item.area == area { text.push(item.title) } }
+    text
+}
+
+/// Sends everything that waits, and returns the requests as text.
+priv fn drain(mut s: life.Store) -> str {
+    let text = ""
+    loop {
+        let .Some(r) = s.next_request() else { return text }
+        text.push("${r.method} ${r.path} ${r.body}\n")
+        s.reply(204, "")
+    }
+}
+
+test "a done item comes back to its old place, and today's count follows" {
+    let s = three()
+    s.done("item-b")
+    assert titles(s, .Do) == "AC"
+    assert s.done[0].title == "B" && s.cleared == 1
+    s.reopen("item-b")
+    assert titles(s, .Do) == "ABC"
+    assert s.done.is_empty() && s.cleared == 0
+    let sent = drain(mut s)
+    assert sent.contains("\"state\":\"done\"") && sent.contains("\"state\":\"open\"")
+}
+
+test "bringing back an item done on an earlier day leaves today's count alone" {
+    let s = loaded()
+    s.done("server-1")
+    assert s.cleared == 2
+    let old = life.Store.open("device-b")
+    let _ = old.next_request()
+    old.reply(200, "{\"items\":[],\"done\":[{\"id\":\"server-9\",\"title\":\"Call\",\"area\":\"do\",\"priority\":\"open\",\"position\":1}],\"cleared_today\":0}")
+    old.reopen("server-9")
+    assert old.items.len() == 1 && old.cleared == 0
+}
+
+test "a deleted item leaves both lists and can be brought back, even after a reload" {
+    let s = three()
+    s.delete("item-b")
+    assert titles(s, .Do) == "AC"
+    assert s.done.is_empty() && s.cleared == 0
+    let _ = drain(mut s)
+    s.reload()
+    let _ = s.next_request()
+    s.reply(200, "{\"items\":[],\"trash\":[{\"id\":\"item-b\",\"title\":\"B\",\"area\":\"do\",\"priority\":\"open\",\"position\":20}],\"cleared_today\":0}")
+    s.reopen("item-b")
+    assert titles(s, .Do) == "B"
+}
+
+test "an edit sends only what changed, and a new area puts the item at its end" {
+    let s = three()
+    assert s.edit("item-a", " A ", "", .Do, .Open)
+    assert s.waiting() == 0
+    assert !s.edit("item-a", "  ", "", .Do, .Open)
+    assert s.edit("item-a", "A2", "", .Do, .High)
+    assert s.edit("item-c", "C", "", .Buy, .Open)
+    assert titles(s, .Do) == "A2B"
+    assert titles(s, .Buy) == "XC"
+    let sent = drain(mut s)
+    assert sent.contains("PATCH /api/items/item-a {\"title\":\"A2\",\"was_title\":\"A\",\"notes\":null,\"was_notes\":null,\"area\":null,\"priority\":\"high\",\"position\":null,\"state\":null,\"shared\":null,\"whom\":null,\"level\":null}")
+    assert sent.contains("\"area\":\"buy\"")
+}
+
+test "an item can be placed first, between two others, last, and in another area" {
+    let s = three()
+    s.place("item-c", .Do, .Some("item-a"))
+    assert titles(s, .Do) == "CAB"
+    s.place("item-c", .Do, .Some("item-b"))
+    assert titles(s, .Do) == "ACB"
+    s.place("item-a", .Do, .None)
+    assert titles(s, .Do) == "CBA"
+    s.place("item-b", .Buy, .Some("item-x"))
+    assert titles(s, .Buy) == "BX"
+    assert titles(s, .Do) == "CA"
+}
+
+test "placing between two items that share a position makes room" {
+    let s = life.Store.open("device-a")
+    let _ = s.next_request()
+    s.reply(200, "{\"items\":[{\"id\":\"item-a\",\"title\":\"A\",\"area\":\"do\",\"priority\":\"open\",\"position\":10},{\"id\":\"item-b\",\"title\":\"B\",\"area\":\"do\",\"priority\":\"open\",\"position\":10},{\"id\":\"item-c\",\"title\":\"C\",\"area\":\"do\",\"priority\":\"open\",\"position\":30}],\"cleared_today\":0}")
+    s.place("item-c", .Do, .Some("item-b"))
+    assert titles(s, .Do) == "ACB"
+    assert s.items[0].position < s.items[1].position && s.items[1].position < s.items[2].position
+}
+
+test "edits, moves and deletes that never reached the server come back in the next run" {
+    let s = three()
+    assert s.edit("item-a", "A2", "", .Do, .Open)
+    s.place("item-c", .Do, .Some("item-a"))
+    s.delete("item-b")
+    let next = life.Store.open("device-b")
+    assert next.restore(s.unsent())
+    let _ = next.next_request()
+    next.reply(200, THREE)
+    assert titles(next, .Do) == "CA2"
+    assert next.waiting() == 3
+}
+
+test "items added before the first load go to the end of the list" {
+    let s = life.Store.open("device-a")
+    assert s.add("First", .Do, .Open)
+    assert s.add("Second", .Do, .Open)
+    let _ = s.next_request()
+    s.reply(200, THREE)
+    assert titles(s, .Do) == "ABCFirstSecond"
+    let .Some(r) = s.next_request() else { assert false; return }
+    assert r.body.contains("\"position\":1030.0")
+}
+
+test "the queue that the first version saved still restores" {
+    let s = life.Store.open("device-b")
+    assert s.restore("{\"changes\":[{\"id\":\"device-a-1\",\"title\":\"Walk\",\"area\":\"routine\",\"priority\":\"open\"},{\"id\":\"server-1\",\"title\":\"\",\"area\":\"\",\"priority\":\"\"}]}")
+    let _ = s.next_request()
+    s.reply(200, ONE)
+    assert s.items.len() == 1 && s.items[0].title == "Walk"
+    assert s.cleared == 2
+}
+
+test "an answer that is not our server's never drops a change or counts as saved" {
+    let s = loaded()
+    assert s.add("Walk", .Routine, .Open)
+    let strange: [(u16, str); 6] = [(200u16, "<html>Hotel Wi-Fi</html>"), (302u16, ""), (404u16, "<html>Not found</html>"), (400u16, ""), (413u16, "too large"), (502u16, "{\"error\":\"no\"}")]
+    for (status, body) in strange {
+        assert path_of(s.next_request()) == "POST /api/items"
+        s.reply(status, body)
+        assert s.waiting() == 1
+        assert s.status is .Offline
+        s.retry()
+    }
+}
+
+test "words the server refuses stay on this machine, also in the next run" {
+    let s = loaded()
+    assert s.add("Walk", .Routine, .High)
+    let _ = s.next_request()
+    s.reply(400, "{\"error\":\"no\"}")
+    assert s.stuck.len() == 1 && s.stuck[0].title == "Walk"
+    let next = life.Store.open("device-b")
+    assert next.restore(s.unsent())
+    assert next.stuck[0].title == "Walk" && next.stuck[0].priority is .High
+    next.resend()
+    assert next.stuck.is_empty() && next.waiting() == 1
+}
+
+test "an edit of an item that changed elsewhere keeps both versions, and later edits follow mine" {
+    let s = three()
+    assert s.edit("item-a", "Mine", "", .Do, .Open)
+    assert s.edit("item-a", "Mine 2", "", .Do, .Open)
+    s.done("item-a")
+    let _ = s.next_request()
+    s.reply(409, "{\"error\":\"changed\"}")
+    let sent = drain_with(mut s, "{\"items\":[{\"id\":\"item-a\",\"title\":\"Theirs\",\"area\":\"do\",\"priority\":\"open\",\"position\":10},{\"id\":\"device-a-1\",\"title\":\"Mine 2\",\"area\":\"do\",\"priority\":\"open\",\"position\":10}],\"cleared_today\":0}")
+    assert sent.contains("POST /api/items {\"id\":\"device-a-1\",\"title\":\"Mine\"")
+    assert sent.contains("PATCH /api/items/device-a-1 {\"title\":\"Mine 2\",\"was_title\":\"Mine\"")
+    assert sent.contains("PATCH /api/items/item-a {\"title\":null")
+    assert titles(s, .Do) == "TheirsMine 2"
+}
+
+/// Answers every request as the server would, with `page` for each load.
+priv fn drain_with(mut s: life.Store, page: str) -> str {
+    let text = ""
+    loop {
+        let .Some(r) = s.next_request() else { return text }
+        text.push("${r.method} ${r.path} ${r.body}\n")
+        if r.method == "GET" { s.reply(200, page) } else { s.reply(204, "") }
+    }
+}
+
+test "unsent changes are never sent to another account" {
+    let mine = "{\"items\":[],\"cleared_today\":0,\"account\":\"me@example.com\"}"
+    let s = life.Store.open("device-a")
+    let _ = s.next_request()
+    s.reply(200, mine)
+    assert s.add("Private", .Journal, .Open)
+    let _ = s.next_request()
+    s.reply(401, "")
+    s.retry()
+    assert path_of(s.next_request()) == "GET /api/items"
+    s.reply(200, "{\"items\":[],\"cleared_today\":0,\"account\":\"other@example.com\"}")
+    assert s.status is .SignedOut && s.waiting() == 1
+    s.retry()
+    let _ = s.next_request()
+    s.reply(200, mine)
+    assert path_of(s.next_request()) == "POST /api/items"
+}
+
+test "a field from a newer server is ignored" {
+    let s = life.Store.open("device-a")
+    let _ = s.next_request()
+    s.reply(200, "{\"items\":[{\"id\":\"item-a\",\"title\":\"A\",\"area\":\"do\",\"priority\":\"open\",\"position\":10,\"later\":[1]}],\"cleared_today\":0,\"later\":{\"x\":1}}")
+    assert s.items.len() == 1
+}
+
+test "the last list shows before the server answers, with the unsent changes on it" {
+    let s = three()
+    assert s.add("Walk", .Do, .Open)
+    s.done("device-a-1")
+    s.done("item-b")
+    let next = life.Store.open("device-b")
+    assert next.show_page(s.page(), true)
+    assert next.restore(s.unsent())
+    assert titles(next, .Do) == "AC"
+    assert next.done.len() == 2 && next.cleared == 2
+    assert next.status is .Loading
+    let old = life.Store.open("device-c")
+    assert !old.show_page("{\"items\":", true) && old.items.is_empty()
+    assert old.show_page(s.page(), false) && old.cleared == 0
+}
+
+test "notes are sent only when they changed, with the notes they were written over" {
+    let s = three()
+    assert s.edit("item-a", "A", "  First\nSecond ", .Do, .Open)
+    assert drain(mut s).contains("\"title\":null,\"was_title\":null,\"notes\":\"First\\nSecond\",\"was_notes\":\"\"")
+    assert s.edit("item-a", "A", "First\nSecond", .Do, .Open) && s.waiting() == 0
+    let long = ""
+    for _ in 0..10001 { long.push("a") }
+    assert !s.edit("item-a", "A", long, .Do, .Open) && !s.notice.is_empty()
+}
+
+test "notes that changed elsewhere keep both versions under the same title" {
+    let s = three()
+    assert s.edit("item-a", "A", "Mine", .Do, .Open)
+    let _ = s.next_request()
+    s.reply(409, "{\"error\":\"changed\"}")
+    let .Some(r) = s.next_request() else { assert false; return }
+    assert r.method == "POST" && r.body.contains("\"title\":\"A\",\"notes\":\"Mine\"")
+}
+
+priv const TRASHED: str = "{\"items\":[],\"trash\":[{\"id\":\"server-1\",\"title\":\"Old\",\"area\":\"buy\",\"priority\":\"low\",\"position\":5000}],\"cleared_today\":0,\"later\":[1]}"
+
+test "an item of the trash can be put back, also after the app was closed" {
+    let s = loaded()
+    s.delete("server-1")
+    assert s.trash[0].title == "Return the library books"
+    let next = life.Store.open("device-b")
+    assert next.show_page(s.page(), true)
+    assert next.restore(s.unsent())
+    assert next.items.is_empty() && next.trash.len() == 1
+    next.reopen("server-1")
+    assert next.trash.is_empty() && next.items[0].id == "server-1"
+}
+
+test "a delete for good waits for the server, and a reload does not bring the item back" {
+    let s = life.Store.open("device-a")
+    let _ = s.next_request()
+    s.reply(200, TRASHED)
+    s.purge("server-1")
+    s.purge("server-1")
+    assert s.trash.is_empty() && s.waiting() == 1
+    let next = life.Store.open("device-b")
+    assert next.restore(s.unsent())
+    let _ = next.next_request()
+    next.reply(200, TRASHED)
+    assert next.trash.is_empty()
+    assert path_of(next.next_request()) == "DELETE /api/items/server-1"
+    next.reply(409, "{\"error\":\"The item is not in the trash.\"}")
+    assert next.waiting() == 0 && !next.notice.is_empty()
+}

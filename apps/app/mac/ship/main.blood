@@ -1,0 +1,20 @@
+/// The shipped app. It talks only to the live server and reads no setting from its surroundings.
+namespace ship
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        ui.WindowHost,
+        mac.WakeSys,
+        mac.WindowSys,
+        ui.desktop.KeychainSys,
+        ui.desktop.CredentialHost.Live,
+        ui.desktop.DesktopSys,
+        ui.desktop.Host.Live,
+        http.DnsLookup,
+        http.ClientFetch(http.ClientFetchConfig.default()),
+    } {
+        mac.start(mac.bundle_config())
+    }
+}

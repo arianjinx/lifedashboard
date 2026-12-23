@@ -1,0 +1,314 @@
+/// The browser entry point: the shared app behind Blood's web surface, plus its queue of requests.
+namespace web
+
+struct State {
+    app: life.App
+    surface: ui.web.Surface<life.Msg>
+    height: f32
+    /// The control that had the keyboard after the last step.
+    focus: ui.Id = ui.Id.none()
+}
+
+priv fn on(mut s: life.App, move msg: life.Msg, move cmds: ui.Cmds<life.Msg>) -> ui.Cmds<life.Msg> {
+    let out = move cmds
+    screen.on(mut s, move msg, mut out)
+    out
+}
+
+/// Sends a press or a release with its button and its held keys. `Surface.step_with` takes every press for a plain left one.
+priv fn press(mut s: State, down: bool, button: ui.Button, mods: u32, x: f32, y: f32) {
+    let at: ui.Input = if down { .Down { x, y } } else { .Up { x, y } }
+    let meta = ui.engine.InputMeta { button, mods: ui.engine.mac_mods(mods), time_ns: s.surface.win.now_ns }
+    let (driver, pump) = ui.engine.InputDriver.begin_input_with_meta(mut s.surface.win, at, 0u64, meta)
+    loop {
+        match move pump {
+            .Done => break
+            .Draw => {
+                screen.draw(s.app, mut s.surface.win.draft)
+                pump = driver.after_draw(mut s.surface.win)
+            }
+            .On { msg } => {
+                let sink = ui.dispatch_prepare(mut s.surface.win)
+                ui.dispatch_commit(mut s.surface.win, on(mut s.app, move msg, move sink))
+                pump = .Draw
+            }
+        }
+    }
+}
+
+@export("open_surface")
+pub fn open_surface(width: f32, height: f32, reduced: bool, device: u64) -> u64 {
+    let app = life.App.open("web-$device")
+    app.width = width
+    std.hot.box_new<State>(State {
+        app: move app
+        surface: ui.web.Surface.open<life.Msg>(width, height, reduced)
+        height
+    })
+}
+
+@export("close_surface")
+pub fn close_surface(handle: u64) -> bool {
+    std.hot.try_box_drop<State>(handle)
+}
+
+@export("step_surface")
+pub fn step_surface(
+    handle: u64, now_ns: u64, kind: u32, mods: u32, a: i32, b: i32, mut header: [u32],
+) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    if kind == ui.engine.EV_RESIZE { s.app.width = a.to_f32() / 16.0; s.height = b.to_f32() / 16.0 }
+    if kind == ui.engine.EV_KEY || kind == ui.engine.EV_A11Y_ACTION { s.app.still = true }
+    if kind == ui.engine.EV_DOWN || kind == ui.engine.EV_UP { s.app.still = false }
+    let button = ui.engine.button_from_mods(mods)
+    if (kind == ui.engine.EV_DOWN || kind == ui.engine.EV_UP) && (!(button is .Left) || mods != 0u32) {
+        press(mut s, kind == ui.engine.EV_DOWN, button, mods, a.to_f32() / 16.0, b.to_f32() / 16.0)
+        let h = s.surface.step_with(mut s.app, now_ns, ui.engine.EV_TICK, 0u32, 0, 0, screen.draw, on)
+        return ui.web.write_header(h, mut header)
+    }
+    let h = s.surface.step_with(mut s.app, now_ns, kind, mods, a, b, screen.draw, on)
+    let focus = s.surface.win.eph.focus
+    let far = if focus == s.focus || !s.app.still { 0.0f32 } else { screen.out_of_sight(s.surface.win, 0.0, s.height) }
+    s.focus = focus
+    if far != 0.0 {
+        let _ = s.surface.step_with(mut s.app, now_ns, ui.engine.EV_MOVE, 0u32, 16, (s.height * 8.0).to_i32(), screen.draw, on)
+        h = s.surface.step_with(mut s.app, now_ns, ui.engine.EV_SCROLL, ui.engine.WHEEL_PRECISE, 0, std.f32.round(0.0 - far * 16.0).to_i32(), screen.draw, on)
+    }
+    if screen.sweep_cards(s.surface.win, mut s.app) {
+        s.surface.win.invalidate()
+        h = s.surface.step_with(mut s.app, now_ns, ui.engine.EV_TICK, 0u32, 0, 0, screen.draw, on)
+    }
+    ui.web.write_header(h, mut header)
+}
+
+@export("edit_surface")
+pub fn edit_surface(
+    handle: u64, id: u64, time_ns: u64, basis: u64, command: u32, anchor: u32, caret: u32, data: [u8],
+) -> bool {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return false }
+    defer { std.hot.box_put<State>(handle, move s) }
+    s.surface.edit_with(mut s.app, id, time_ns, basis, command, anchor, caret, data, screen.draw, on)
+}
+
+// Reborrow `out` as `out[0u64..len]` so its scope ends before `defer` restores `s`
+// (all `Surface.copy_*` planes hold plain `Copy` values, never views into `s`).
+@export("read_surface_text")
+pub fn read_surface_text(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let len = out.len()
+    s.surface.copy_text(mut out[0u64..len])
+}
+
+@export("read_surface_quads")
+pub fn read_surface_quads(handle: u64, mut out: [ui.engine.QuadInst]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let len = out.len()
+    s.surface.copy_quads(mut out[0u64..len])
+}
+
+@export("read_surface_tris")
+pub fn read_surface_tris(handle: u64, mut out: [ui.engine.TriInst]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let len = out.len()
+    s.surface.copy_tris(mut out[0u64..len])
+}
+
+@export("read_surface_icons")
+pub fn read_surface_icons(handle: u64, mut out: [ui.engine.IconRun]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let len = out.len()
+    s.surface.copy_icons(mut out[0u64..len])
+}
+
+@export("read_surface_runs")
+pub fn read_surface_runs(handle: u64, mut out: [ui.engine.TextRun]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let len = out.len()
+    s.surface.copy_runs(mut out[0u64..len])
+}
+
+@export("read_surface_glyphs")
+pub fn read_surface_glyphs(handle: u64, mut out: [ui.engine.GlyphInst]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let len = out.len()
+    s.surface.copy_glyphs(mut out[0u64..len])
+}
+
+@export("read_surface_strokes")
+pub fn read_surface_strokes(handle: u64, mut out: [ui.engine.StrokeInst]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let len = out.len()
+    s.surface.copy_strokes(mut out[0u64..len])
+}
+
+@export("read_surface_images")
+pub fn read_surface_images(handle: u64, mut out: [ui.engine.ImageInst]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let len = out.len()
+    s.surface.copy_images(mut out[0u64..len])
+}
+
+@export("read_surface_clips")
+pub fn read_surface_clips(handle: u64, mut out: [ui.engine.ClipRect]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let len = out.len()
+    s.surface.copy_clips(mut out[0u64..len])
+}
+
+@export("read_surface_controls")
+pub fn read_surface_controls(handle: u64, mut out: [ui.engine.A11yNode]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let len = out.len()
+    s.surface.copy_controls(mut out[0u64..len])
+}
+
+@export("read_surface_names")
+pub fn read_surface_names(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let len = out.len()
+    s.surface.copy_names(mut out[0u64..len])
+}
+
+@export("read_surface_surfaces")
+pub fn read_surface_surfaces(handle: u64, mut out: [ui.web.SurfaceWire]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let len = out.len()
+    s.surface.copy_surfaces(mut out[0u64..len])
+}
+
+/// Writes the next request as "METHOD path account\nbody" and returns its length, or 0 when there is nothing to send.
+@export("next_request")
+pub fn next_request(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let .Some(request) = s.app.next_request() else { return 0u32 }
+    let text = std.bytes.of_str("${request.method} ${request.path} ${s.app.store.account}\n${request.body}")
+    if text.len() > out.len() {
+        s.app.reply(0, "")
+        return 0u32
+    }
+    for i in 0..text.len() { out[i] = text[i] }
+    text.len().to_u32()
+}
+
+@export("settle_request")
+pub fn settle_request(handle: u64, status: u32, body: [u8]) {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return }
+    defer { std.hot.box_put<State>(handle, move s) }
+    s.app.reply(status.to_u16(), std.text.from_utf8_lossy(body))
+    s.surface.win.invalidate()
+}
+
+/// Lets a stopped queue run again, and reads the list when nothing else waits.
+@export("refresh")
+pub fn refresh(handle: u64) {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return }
+    defer { std.hot.box_put<State>(handle, move s) }
+    s.app.store.retry()
+    if s.app.store.status is .Synced { s.app.store.reload() }
+    s.surface.win.invalidate()
+}
+
+/// 0 while the queue runs, 1 when it stopped because the server is out of reach, 2 when the person asked to sign in,
+/// 3 when they logged out, 4 when `copied` has text for the clipboard, 5 when they asked for Notion's page of tokens.
+@export("attention")
+pub fn attention(handle: u64) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    if s.app.take_log_out() { return 3u32 }
+    if s.app.take_sign_in() { return 2u32 }
+    if !s.app.copy.is_empty() { return 4u32 }
+    if s.app.take_token_page() { return 5u32 }
+    if s.app.store.status is .Offline { 1u32 } else { 0u32 }
+}
+
+/// Writes the text to copy and returns its length. It stays for the next call when `out` is too short.
+@export("copied")
+pub fn copied(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let text = std.bytes.of_str(s.app.copy)
+    let size = text.len()
+    if size <= out.len() {
+        for i in 0..size { out[i] = text[i] }
+        s.app.copy = ""
+    }
+    size.to_u32()
+}
+
+/// Keeps what is at the bottom of the page clear of the part of the screen a phone keeps for itself.
+@export("keep_clear")
+pub fn keep_clear(handle: u64, bottom: f32) {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return }
+    defer { std.hot.box_put<State>(handle, move s) }
+    s.app.bottom = bottom
+    s.surface.win.invalidate()
+}
+
+/// 1 while a card is being dragged, 2 while a rectangle selects cards.
+@export("dragging")
+pub fn dragging(handle: u64) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    if s.app.drag is .Some(_) { 1u32 } else if s.app.band is .Some(_) { 2u32 } else { 0u32 }
+}
+
+/// Writes the unsent changes and returns their length. Nothing is written when `out` is too short.
+@export("unsent")
+pub fn unsent(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let text = std.bytes.of_str(s.app.kept())
+    if text.len() <= out.len() { for i in 0..text.len() { out[i] = text[i] } }
+    text.len().to_u32()
+}
+
+/// Returns `false` when the text is not what `unsent` wrote.
+@export("restore")
+pub fn restore(handle: u64, text: [u8]) -> bool {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return false }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let known = s.app.restore(std.text.from_utf8_lossy(text))
+    s.surface.win.invalidate()
+    known
+}
+
+/// A number that changes with the lists, so `page` is read only when there is something new.
+@export("edition")
+pub fn edition(handle: u64) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    (s.app.store.edition % 0x7fffffffu64).to_u32()
+}
+
+/// Writes the lists as text and returns its length. Nothing is written when `out` is too short.
+@export("page")
+pub fn page(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let text = std.bytes.of_str(s.app.store.page())
+    if text.len() <= out.len() { for i in 0..text.len() { out[i] = text[i] } }
+    text.len().to_u32()
+}
+
+@export("show_page")
+pub fn show_page(handle: u64, today: bool, text: [u8]) -> bool {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return false }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let known = s.app.store.show_page(std.text.from_utf8_lossy(text), today)
+    s.surface.win.invalidate()
+    known
+}

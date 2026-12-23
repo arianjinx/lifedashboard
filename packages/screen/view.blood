@@ -1,0 +1,1853 @@
+namespace screen
+
+
+priv const PAGE: u32 = 0x121315u32
+priv const CARD: u32 = 0x1f2022u32
+priv const PANEL: u32 = 0x1c1d1fu32
+priv const INSET: u32 = 0x18191bu32
+/// The fill of a selected card.
+priv const PICKED: u32 = 0x2d2419u32
+priv const LINE: u32 = 0x303134u32
+priv const EDGE: u32 = 0x343538u32
+priv const WHITE: u32 = 0xededf0u32
+priv const LIGHT: u32 = 0xd4d4d8u32
+priv const GREY: u32 = 0x9a9aa1u32
+priv const AMBER: u32 = 0xf59e0bu32
+priv const PEACH: u32 = 0xfdba74u32
+priv const GREEN: u32 = 0x34d399u32
+priv const SKY: u32 = 0x7dd3fcu32
+priv const ROSE: u32 = 0xfca5a5u32
+priv const DARK: u32 = 0x1a1305u32
+
+/// The colours and size of one button.
+@derive(Copy)
+priv struct Look {
+    w: f32
+    h: f32
+    bg: Option<u32> = .Some(CARD)
+    line: Option<u32> = .Some(EDGE)
+    fg: u32 = WHITE
+    icon: u32 = WHITE
+    round: f32 = 7.0
+    /// Set on a button that shows a choice, so a screen reader says whether it is on.
+    picked: Option<bool> = .None
+    /// Set on a line of a menu, which starts at the left.
+    line_up: bool = false
+}
+
+priv fn rgb(hex: u32) -> ui.Color { ui.Color.from_rgb(hex, 1.0) }
+
+priv fn paint(hex: Option<u32>) -> ui.Color { match hex { .Some(h) => rgb(h), .None => ui.Color.clear() } }
+
+/// Whether the field `key` of the open box shows its hint. Its hint and its colour both follow this one answer, so
+/// the hint and the words never show together.
+priv fn hinted(s: life.App, v: ui.View<life.Msg>, key: str, value: str) -> bool {
+    value.is_empty() && v.scope_id().child(key).bits != s.composing
+}
+
+/// The style of a hint. It leaves at once, since one that fades out with its dialog would lie over the first words.
+priv fn hint_style(pad: ui.Insets) -> ui.Style { ui.Style { pad, transition: .Snap } }
+
+/// The colour of a field's own text. A native empty field draws its label, which would double the hint.
+priv fn typed(hint: bool) -> ui.Color {
+    if hint && !(std.os.target() is .Wasm) { ui.Color.clear() } else { rgb(WHITE) }
+}
+
+/// What `composing` of the app has to be for what `w` holds.
+pub fn composed_in(w: ui.Scene<life.Msg>) -> u64 { match w.eph.preedit { .Some(p) => p.field.bits, .None => 0u64 } }
+
+/// The caret of a field. The apps outside the browser blink it through `caret_off`.
+priv fn caret(s: life.App) -> ui.Color { if s.caret_off { ui.Color.clear() } else { rgb(AMBER) } }
+
+priv fn icon_of(a: life.Area) -> str {
+    match a { .Do => life.ICON_CHECK_BOX, .Buy => life.ICON_SHOPPING_CART, .Routine => life.ICON_REPEAT, .Dont => life.ICON_BLOCK, .Idea => life.ICON_LIGHTBULB, .Journal => life.ICON_BOOK }
+}
+
+priv fn ink_of(a: life.Area) -> u32 {
+    match a { .Do => GREEN, .Buy => PEACH, .Routine => SKY, .Dont => ROSE, .Idea => 0xfcd34du32, .Journal => LIGHT }
+}
+
+priv fn say(mut v: ui.View<life.Msg>, key: str, text: str, size: f32, face: u8, color: u32) {
+    let st = v.style(ui.Style { font: ui.Font.sized(size, face), color: .Some(rgb(color)) })
+    v.text_box(key, text, .Fixed(life.measure(text, face, size)), .Fixed(std.f32.ceil(size * 1.4)), st)
+}
+
+/// The first of `texts` that fits in `room`, or nothing when none does. Put the longest first.
+priv fn fitting(texts: Vec<str>, face: u8, size: f32, room: f32) -> str {
+    for text in texts { if life.measure(text, face, size) <= room { return text.clone() } }
+    ""
+}
+
+priv fn paragraph(mut v: ui.View<life.Msg>, key: str, text: str, size: f32, face: u8, color: u32, width: f32) {
+    v.col(key, ui.Box {}) { mut v =>
+        let parts = life.lines(text, face, size, width)
+        for n in 0..parts.len() { v.row_ix(n, ui.Box {}) { mut v => say(mut v, "line", parts[n], size, face, color) } }
+    }
+}
+
+priv fn glyph(mut v: ui.View<life.Msg>, key: str, icon: str, size: f32, color: u32) {
+    let st = v.style(ui.Style { font: ui.Font.aligned(size, life.FACE_ICON, .Center), color: .Some(rgb(color)), pad: ui.Insets { left: 0.0, top: 2.5, right: 0.0, bottom: 0.0 } })
+    v.text_box(key, icon, .Fixed(size + 2.0), .Fixed(size + 4.0), st)
+    v.decorative()
+}
+
+priv fn rule(mut v: ui.View<life.Msg>, key: str) {
+    let st = v.style(ui.Style { bg: .Some(rgb(LINE)) })
+    v.rect(key, ui.Box { style: st, h: .Fixed(1.0) })
+    v.decorative()
+}
+
+/// The fill of a button under the pointer, and while it is pressed.
+priv fn lit(bg: Option<u32>, pressed: bool) -> u32 {
+    match bg {
+        .None => if pressed { 0x2e2f32u32 } else { 0x232427u32 }
+        .Some(AMBER) => if pressed { 0xd98a06u32 } else { 0xfbb034u32 }
+        .Some(h) => h + if pressed { 0x141414u32 } else { 0x0a0a0au32 }
+    }
+}
+
+/// A button: a filled box, an icon and a label, with one hit target over the whole box.
+priv fn action(mut v: ui.View<life.Msg>, key: str, icon: str, label: str, name: str, look: Look, move msg: life.Msg) {
+    v.stack(key, ui.Box { w: .Fixed(look.w), h: .Fixed(look.h) }) { mut v =>
+        let id = v.scope_id().child("hit")
+        let hit = v.style(ui.Style { font: ui.Font.sized(0.0, life.FACE_TEXT), bg: .Some(paint(look.bg)), hover_bg: .Some(rgb(lit(look.bg, false))), pressed_bg: .Some(rgb(lit(look.bg, true))), border_w: 1.0, border: .Some(paint(look.line)), radius: look.round, focus_for: id, pad: ui.Insets.zero() })
+        v.button_box("hit", name, .Fill, .Fill, hit, move msg)
+        if look.picked is .Some(on) { v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "") }
+        let pad = v.style(ui.Style { pad: ui.Insets.xy(if look.line_up { 10.0 } else { 0.0 }, 0.0) })
+        v.row("face", ui.Box { style: pad, h: .Fill, gap: if look.line_up { 8.0 } else { 5.0 }, align: .Center, justify: if look.line_up { .Start } else { .Center } }) { mut v =>
+            v.decorative()
+            if !icon.is_empty() { glyph(mut v, "icon", icon, 16.0, look.icon) }
+            if !label.is_empty() { say(mut v, "label", label, 13.0, life.FACE_STRONG, look.fg) }
+        }
+    }
+}
+
+priv fn stat(mut v: ui.View<life.Msg>, key: str, label: str, icon: str, icon_ink: u32, number: u64, number_ink: u32, notes: Vec<str>, note_ink: u32, width: f32) {
+    let box = v.style(ui.Style { bg: .Some(rgb(PANEL)), border_w: 1.0, border: .Some(rgb(LINE)), radius: 5.0, pad: ui.Insets.xy(16.0, 14.0) })
+    v.col(key, ui.Box { style: box, h: .Fixed(84.0), gap: 6.0 }) { mut v =>
+        v.row("top", ui.Box { align: .Center }) { mut v =>
+            say(mut v, "label", label, 12.0, life.FACE_STRONG, 0xc4c4c9u32)
+            v.spacer("push", .Fill, .Fixed(1.0))
+            glyph(mut v, "icon", icon, 16.0, icon_ink)
+        }
+        v.row("bottom", ui.Box { align: .Center }) { mut v =>
+            say(mut v, "number", "$number", 24.0, life.FACE_TITLE, number_ink)
+            v.spacer("push", .Fill, .Fixed(1.0))
+            let note = fitting(notes, life.FACE_CODE, 12.0, width - 44.0 - life.measure("$number", life.FACE_TITLE, 24.0))
+            if !note.is_empty() { say(mut v, "note", note, 12.0, life.FACE_CODE, note_ink) }
+        }
+    }
+}
+
+priv fn stats_a(s: life.App, mut v: ui.View<life.Msg>, width: f32) {
+    let high = s.count_at(.High)
+    let medium = s.count_at(.Medium)
+    let low = s.count_at(.Low)
+    let notes: Vec<str> = if high > 0 { ["$high High · $medium Med", "$high High"] } else { ["$medium Med · $low Low", "$medium Med"] }
+    stat(mut v, "open", "Open items", life.ICON_INBOX, PEACH, s.open_count(), WHITE, [if s.has_family() { if s.list is .Family { "Family" } else { "Yours" } } else { "Life Inbox" }], GREY, width)
+    stat(mut v, "flagged", "Prioritized", life.ICON_FLAG, PEACH, high + medium + low, WHITE, notes, PEACH, width)
+}
+
+priv fn stats_b(s: life.App, mut v: ui.View<life.Msg>, width: f32) {
+    let active: u64 = 0
+    for a in life.areas() { if s.count_in(a) > 0 { active += 1 } }
+    stat(mut v, "areas", "Active areas", life.ICON_GRID_VIEW, SKY, active, WHITE, ["of 6 areas", "of 6"], GREY, width)
+    v.stack("cleared", ui.Box { h: .Fixed(84.0) }) { mut v =>
+        let open = s.shown is .Done
+        let id = v.scope_id().child("hit")
+        let hit = v.style(ui.Style { font: ui.Font.sized(0.0, life.FACE_TEXT), bg: .Some(rgb(PANEL)), hover_bg: .Some(rgb(CARD)), pressed_bg: .Some(rgb(0x2b2c2fu32)), border_w: 1.0, border: .Some(rgb(if open { AMBER } else { LINE })), radius: 5.0, focus_for: id, pad: ui.Insets.zero() })
+        v.button_box("hit", "Cleared today: ${s.store.cleared}. See done items", .Fill, .Fill, hit, life.Msg.Show(if open { life.Shown.Cards } else { life.Shown.Done }))
+        v.describe(if open { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+        let pad = v.style(ui.Style { pad: ui.Insets.xy(16.0, 14.0) })
+        v.col("face", ui.Box { style: pad, h: .Fill, gap: 6.0 }) { mut v =>
+            v.decorative()
+            v.row("top", ui.Box { align: .Center }) { mut v =>
+                say(mut v, "label", "Cleared today", 12.0, life.FACE_STRONG, 0xc4c4c9u32)
+                v.spacer("push", .Fill, .Fixed(1.0))
+                glyph(mut v, "icon", life.ICON_CHECK_CIRCLE, 16.0, GREEN)
+            }
+            v.row("bottom", ui.Box { align: .Center }) { mut v =>
+                say(mut v, "number", "${s.store.cleared}", 24.0, life.FACE_TITLE, GREEN)
+                v.spacer("push", .Fill, .Fixed(1.0))
+                say(mut v, "note", if open { "Close" } else { "See done" }, 12.0, life.FACE_CODE, PEACH)
+            }
+        }
+    }
+}
+
+priv fn tag(mut v: ui.View<life.Msg>, key: str, text: str, ink: u32) {
+    let box = v.style(ui.Style { bg: .Some(rgb(0x1a1b1du32)), radius: 3.0, pad: ui.Insets.xy(8.0, 4.0) })
+    v.row(key, ui.Box { style: box, w: .Hug }) { mut v => say(mut v, "label", text, 12.0, life.FACE_STRONG, ink) }
+}
+
+priv fn chip(mut v: ui.View<life.Msg>, priority: life.Priority) {
+    let (bg, fg) = match priority {
+        .Open => (0x1a1b1du32, 0x9a9aa1u32)
+        .Low => (0x2b2c2fu32, 0xc4c4c9u32)
+        .Medium => (0x3f2c14u32, PEACH)
+        .High => (0x451c1cu32, ROSE)
+    }
+    let box = v.style(ui.Style { bg: .Some(rgb(bg)), radius: 3.0, pad: ui.Insets.xy(8.0, 4.0) })
+    v.row("chip", ui.Box { style: box, w: .Hug }) { mut v => say(mut v, "label", priority.name(), 12.0, life.FACE_STRONG, fg) }
+}
+
+/// The character that stands for a line break inside a field, because Blood's fields drop real ones.
+priv const BREAK: str = "\u{e00a}"
+
+/// The size of the notes under a title, and of an entry in Journal.
+priv const NOTES: f32 = 14.0
+priv const ENTRY: f32 = 16.0
+
+/// The notes as a card shows them: all of a journal entry, and the first lines of any other item.
+priv fn shown_notes(item: life.Item, width: f32) -> Vec<str> {
+    if item.notes.is_empty() { return [] }
+    if item.area is .Journal { return life.paragraphs(item.notes, life.FACE_TEXT, ENTRY, width) }
+    let all = life.paragraphs(item.notes, life.FACE_TEXT, NOTES, width)
+    if all.len() <= 3 { return all }
+    [all[0].clone(), all[1].clone(), "${all[2]}..."]
+}
+
+priv fn notes_height(item: life.Item, lines: u64) -> f32 {
+    if lines == 0 { 0.0 } else { (if item.has_title() { 8.0 } else { 0.0 }) + lines.to_f32() * if item.area is .Journal { 26.0 } else { 20.0 } }
+}
+
+/// How far the pointer travels before a press on a card becomes a drag.
+priv const LIFT: f32 = 5.0
+
+/// What a pointer drag on a card means. A press that never travels far enough opens the card.
+priv fn dragged(s: life.App, id: str, ev: ui.DragEvent, over: Option<life.Target>) -> Option<life.Msg> {
+    let lifted = s.drag is .Some(_)
+    let far = ev.dx * ev.dx + ev.dy * ev.dy >= LIFT * LIFT
+    match ev.kind {
+        .Start => .None
+        .Move => if s.refused { .None } else if lifted || far { .Some(life.Msg.Lift(life.Drag { id: id.clone(), x: ev.x, y: ev.y, target: over.clone() })) } else { .None }
+        .End => if s.refused { .Some(life.Msg.DropBack) } else if lifted { .Some(life.Msg.Drop) } else { .Some(life.Msg.Edit(id.clone())) }
+        .Cancel => if lifted || s.refused { .Some(life.Msg.DropBack) } else { .None }
+    }
+}
+
+/// Opens the context menu for `spot` on a right-click.
+priv fn pointed(s: life.App, ev: ui.InputEvent, move spot: life.Spot) -> ui.Reply<life.Msg> {
+    let busy = s.editor is .Some(_) || s.help || s.leaving || !s.purging.is_empty() || s.drag is .Some(_)
+    match ev.kind {
+        .Down { button, .. } => if button is .Right && !busy { .Send(life.Msg.Point(life.Context { spot: move spot, x: ev.rect.x + ev.x, y: ev.rect.y + ev.y })) } else { .Pass }
+        _ => .Pass
+    }
+}
+
+/// Command-click takes a card into the selection or out of it. Shift-click selects everything up to it.
+/// Blood gives a press to no other handler below this one, so it also opens the context menu.
+priv fn chosen(s: life.App, ev: ui.InputEvent, id: str) -> ui.Reply<life.Msg> {
+    match ev.kind {
+        .Down { button, .. } => if !(button is .Left) { pointed(s, ev, .Card(id.clone())) } else if ev.mods.cmd { .Send(life.Msg.Pick(id.clone())) } else if ev.mods.shift { .Send(life.Msg.PickTo(id.clone())) } else { .Pass }
+        _ => .Pass
+    }
+}
+
+/// A press on the page between the cards. It drags a rectangle that selects cards, and gives the page the keyboard,
+/// so its keys act on the selection.
+priv fn swept(s: life.App, move ev: ui.InputEvent) -> ui.Reply<life.Msg> {
+    let picked = s.picked()
+    match ev.kind {
+        .Down { button, .. } => {
+            if !(button is .Left) || s.width < WIDE { return pointed(s, ev, .Page) }
+            let more = ev.mods.cmd || ev.mods.shift
+            .Send(life.Msg.Sweep(life.Band { from_x: ev.x, from_y: ev.y, x: ev.rect.x + ev.x, y: ev.rect.y + ev.y, left: ev.rect.x, top: ev.rect.y, kept: if more { picked } else { [] } }))
+        }
+        .Move => if s.band is .Some(b) { .Send(life.Msg.Sweep(life.Band { from_x: b.from_x, from_y: b.from_y, x: ev.rect.x + ev.x, y: ev.rect.y + ev.y, left: ev.rect.x, top: ev.rect.y, kept: b.kept.clone() })) } else { .Pass }
+        .Up { .. } => if s.band is .Some(_) { .Send(life.Msg.EndSweep) } else { .Pass }
+        .Cancel => if s.band is .Some(_) { .Send(life.Msg.EndSweep) } else { .Pass }
+        .Key { key, .. } => match key {
+            .Delete => if picked.is_empty() { .Pass } else { .Send(life.Msg.Remove(picked[0].clone())) }
+            .Backspace => if picked.is_empty() { .Pass } else { .Send(life.Msg.Remove(picked[0].clone())) }
+            .Char { ch: 97 } => if ev.mods.cmd { .Send(life.Msg.PickAll) } else { .Pass }
+            .Char { ch: 99 } => if ev.mods.cmd && !picked.is_empty() { .Send(life.Msg.Copy(picked[0].clone())) } else { .Pass }
+            .Char { ch: 122 } => if ev.mods.cmd && s.undo is .Some(_) { .Send(life.Msg.Undo) } else { .Pass }
+            _ => .Pass
+        }
+        _ => .Pass
+    }
+}
+
+priv fn band_box(b: life.Band) -> ui.Rect {
+    let (x, y) = (b.left + b.from_x, b.top + b.from_y)
+    ui.Rect.new(std.num.min(x, b.x), std.num.min(y, b.y), std.num.max(x, b.x) - std.num.min(x, b.x), std.num.max(y, b.y) - std.num.min(y, b.y))
+}
+
+/// Selects the cards under the rectangle, from where the last drawn page has them. The app around this one calls it
+/// after each step, because the list also scrolls under a pointer that rests. Returns whether to draw again.
+pub fn sweep_cards(w: ui.Scene<life.Msg>, mut s: life.App) -> bool {
+    let .Some(b) = s.band else { return false }
+    let .Some(body) = w.rect_of(body_id()) else { return false }
+    let moved = b.left != body.x || b.top != body.y
+    let now = life.Band { from_x: b.from_x, from_y: b.from_y, x: b.x, y: b.y, left: body.x, top: body.y, kept: b.kept.clone() }
+    let area = band_box(now)
+    let found = now.kept.clone()
+    let columns = columns_in(s.width - side_of(s.width) * 2.0)
+    for (a, count) in filled(s) {
+        let across = columns_of(a, columns)
+        let places = found_in(s, a)
+        for n in 0..count {
+            let .Some(at) = w.rect_of(place_of(a, n, across)) else { continue }
+            if at.x > area.x + area.w || at.x + at.w < area.x || at.y > area.y + area.h || at.y + at.h < area.y { continue }
+            let id = s.store.items[places[n]].id.clone()
+            if !found.contains(id) { found.push(move id) }
+        }
+    }
+    let changed = moved || found != s.selected
+    s.band = .Some(move now)
+    s.selected = move found
+    changed
+}
+
+/// The rectangle that selects cards.
+priv fn band(s: life.App, mut v: ui.View<life.Msg>) {
+    let .Some(b) = s.band else { return }
+    let at = band_box(b)
+    if at.w < 3.0 && at.h < 3.0 { return }
+    let place = v.style(ui.Style { overlay: true, blocks_input: false, pad: ui.Insets { left: std.num.max(at.x, 0.0), top: std.num.max(at.y, 0.0), right: 0.0, bottom: 0.0 } })
+    v.col("band", ui.Box { style: place, w: .Fill, h: .Fill }) { mut v =>
+        v.decorative()
+        let line = v.style(ui.Style { overlay: true, blocks_input: false, bg: .Some(rgb(AMBER).with_alpha(0.12)), border_w: 1.0, border: .Some(rgb(AMBER)), radius: 2.0 })
+        v.rect("box", ui.Box { style: line, w: .Fixed(at.w + std.num.min(at.x, 0.0)), h: .Fixed(at.h + std.num.min(at.y, 0.0)) })
+        v.decorative()
+    }
+}
+
+priv fn card_height(item: life.Item, width: f32, tap: f32) -> f32 {
+    let title = if item.has_title() { life.lines(item.title, life.FACE_STRONG, 15.0, width - 34.0).len().to_f32() * 21.0 } else { 0.0 }
+    34.0 + title + notes_height(item, shown_notes(item, width - 34.0).len()) + (if item.shared { 26.0 } else { 0.0 }) + 16.0 + tap
+}
+
+/// Who added a shared item and who it is for.
+priv fn sharing(s: life.App, item: life.Item) -> str {
+    let whom = if item.whom.is_empty() { if s.store.others.len() == 1 { "both of you" } else { "everyone" } } else { s.store.name_of(item.whom) }
+    if whom == "You" { whom = "you" }
+    if item.by.is_empty() { "For $whom" } else { "From ${s.store.name_of(item.by)}, for $whom" }
+}
+
+priv fn card(s: life.App, mut v: ui.View<life.Msg>, item: life.Item, width: f32, tap: f32, columns: u64, over: Option<life.Target>, number: str) {
+    let held = s.is_held(item.id)
+    let selected = s.is_selected(item.id)
+    let aimed = s.drag is .Some(d) && d.target is .Some(life.Target.Card(id)) && id == item.id
+    let marked = s.context is .Some(c) && c.spot is .Card(id) && id == item.id
+    let high = card_height(item, width, tap)
+    v.stack("card", ui.Box { h: .Fixed(high) }) { mut v =>
+        let id = v.scope_id().child("hit")
+        let hit = v.style(ui.Style { font: ui.Font.sized(0.0, life.FACE_TEXT), bg: .Some(rgb(if held { INSET } else if selected { PICKED } else { CARD })), hover_bg: .Some(rgb(if held { INSET } else if selected { 0x35291au32 } else { 0x26272au32 })), pressed_bg: .Some(rgb(if held { INSET } else if selected { 0x3a2d1cu32 } else { 0x2a2b2eu32 })), border_w: 1.0, border: .Some(rgb(if aimed || marked || selected { AMBER } else { LINE })), radius: 5.0, focus_for: id, pad: ui.Insets.zero() })
+        v.button_box("hit", "Edit: ${item.title}", .Fill, .Fill, hit, life.Msg.Edit(item.id.clone()))
+        if selected { v.describe(ui.SELECTABLE | ui.SELECTED, "") }
+        v.on_input(|move ev| chosen(s, ev, item.id))
+        v.on_drag(|ev: ui.DragEvent| -> Option<life.Msg> { dragged(s, item.id, ev, over) })
+        for key in [ui.KeyIn.Delete, ui.KeyIn.Backspace] {
+            v.on_key(key, ui.Mods {}, life.Msg.Remove(item.id.clone()))
+            v.on_key(key, ui.Mods { cmd: true }, life.Msg.Remove(item.id.clone()))
+        }
+        v.on_key(.Char { ch: 99 }, ui.Mods { cmd: true }, life.Msg.Copy(item.id.clone()))
+        v.on_key(.Char { ch: 97 }, ui.Mods { cmd: true }, life.Msg.PickAll)
+        if s.undo is .Some(_) { v.on_key(.Char { ch: 122 }, ui.Mods { cmd: true }, life.Msg.Undo) }
+        for (key, way) in [(ui.KeyIn.Left, life.Way.Left), (ui.KeyIn.Right, life.Way.Right), (ui.KeyIn.Up, life.Way.Up), (ui.KeyIn.Down, life.Way.Down)] {
+            v.on_key(key, ui.Mods {}, life.Msg.Walk(item.id.clone(), way))
+        }
+        let box = v.style(ui.Style { pad: ui.Insets.all(17.0), opacity: if held { 0.35 } else { 1.0 } })
+        v.col("face", ui.Box { style: box, h: .Fill, gap: 16.0 }) { mut v =>
+            v.col("words", ui.Box {}) { mut v =>
+                v.decorative()
+                if item.has_title() { paragraph(mut v, "title", item.title, 15.0, life.FACE_STRONG, WHITE, width - 34.0) }
+                let lines = shown_notes(item, width - 34.0)
+                if !lines.is_empty() {
+                    if item.has_title() { v.spacer("above", .Fill, .Fixed(8.0)) }
+                    let entry = item.area is .Journal
+                    for n in 0..lines.len() {
+                        v.row_ix(n, ui.Box { h: .Fixed(if entry { 26.0 } else { 20.0 }) }) { mut v =>
+                            say(mut v, "line", lines[n], if entry { ENTRY } else { NOTES }, life.FACE_TEXT, if entry { LIGHT } else { GREY })
+                        }
+                    }
+                }
+                if item.shared {
+                    v.spacer("over", .Fill, .Fixed(8.0))
+                    v.row("sharing", ui.Box { h: .Fixed(18.0) }) { mut v => say(mut v, "text", one_line(sharing(s, item), width - 50.0), 13.0, life.FACE_STRONG, SKY) }
+                }
+            }
+            v.row("foot", ui.Box { align: .Center, gap: 8.0, h: .Fixed(tap) }) { mut v =>
+                if item.area is .Journal { say(mut v, "number", number, 14.0, life.FACE_TITLE, PEACH) } else { chip(mut v, item.priority) }
+                let level = item.level.name()
+                let taken = 34.0 + 109.0 + 18.0 + 24.0 + life.measure(item.priority.name(), life.FACE_STRONG, 12.0) + 16.0
+                if !(item.level is .Unset || item.area is .Journal) && width - taken >= life.measure(level, life.FACE_STRONG, 12.0) + 16.0 { tag(mut v, "level", level, GREY) }
+                v.spacer("push", .Fill, .Fixed(1.0))
+                glyph(mut v, "pencil", life.ICON_EDIT, 16.0, GREY)
+                action(mut v, "done", life.ICON_CHECK_CIRCLE, "Mark done", "Mark done: ${item.title}", Look { w: 109.0, h: tap, bg: .Some(INSET), fg: LIGHT, icon: LIGHT }, life.Msg.Done(item.id.clone()))
+            }
+        }
+        if aimed { landing(mut v, width, high, columns, s.lands_after(item.id)) }
+    }
+    v.on_input(|move ev| pointed(s, ev, .Card(item.id.clone())))
+}
+
+/// The amber line on the side of a card where the dragged one would land.
+priv fn landing(mut v: ui.View<life.Msg>, width: f32, high: f32, columns: u64, after: bool) {
+    let beside = columns > 1
+    let left = if beside && after { width - 4.0 } else { 0.0 }
+    let top = if !beside && after { high - 4.0 } else { 0.0 }
+    let pad = v.style(ui.Style { pad: ui.Insets { left, top, right: 0.0, bottom: 0.0 } })
+    v.col("landing", ui.Box { style: pad, h: .Fill }) { mut v =>
+        let line = v.style(ui.Style { bg: .Some(rgb(AMBER)), radius: 2.0 })
+        v.rect("line", ui.Box { style: line, w: if beside { .Fixed(4.0) } else { .Fill }, h: if beside { .Fill } else { .Fixed(4.0) } })
+        v.decorative()
+    }
+}
+
+/// The open items of `a` that the filter lets through, as places in the store's list.
+priv fn found_in(s: life.App, a: life.Area) -> Vec<u64> {
+    let found: Vec<u64> = []
+    for ix in 0..s.store.items.len() { if s.store.items[ix].area == a && s.passes(s.store.items[ix]) { found.push(ix) } }
+    found
+}
+
+/// The part of the page that scrolls under the header.
+priv fn body_id() -> ui.Id { ui.key("window").child("frame").child("page").child("body") }
+
+/// The place of card number `n` of an area that shows `across` cards in a row.
+priv fn place_of(a: life.Area, n: u64, across: u64) -> ui.Id {
+    let c = n % across
+    body_id().child(a.wire()).index(n - c).index(c).child("card")
+}
+
+/// The areas on screen that have cards, with the number of cards of each.
+priv fn filled(s: life.App) -> Vec<(life.Area, u64)> {
+    let out: Vec<(life.Area, u64)> = []
+    for a in life.areas() {
+        if !(s.shown is .Cards || (s.shown is .Only(x) && x == a)) { continue }
+        let n = found_in(s, a).len()
+        if n > 0 { out.push((a, n)) }
+    }
+    out
+}
+
+/// The button of the card `id`, or of the card that lies `way` from it. `.None` when there is no such card on screen.
+priv fn card_button(s: life.App, id: str, way: Option<life.Way>) -> Option<ui.Id> {
+    let .Some(item) = s.store.find(id) else { return .None }
+    let areas = filled(s)
+    let columns = columns_in(s.width - side_of(s.width) * 2.0)
+    for k in 0..areas.len() {
+        let (a, count) = areas[k]
+        if a != item.area { continue }
+        let found = found_in(s, a)
+        let across = columns_of(a, columns)
+        for n in 0..count {
+            if s.store.items[found[n]].id != id { continue }
+            let back = way is .Some(w) && (w is .Left || w is .Up)
+            let step: u64 = if way is .Some(w) && (w is .Up || w is .Down) { across } else { 1 }
+            if way is .None { return .Some(place_of(a, n, across).child("hit")) }
+            if back && n >= step { return .Some(place_of(a, n - step, across).child("hit")) }
+            if !back && n + step < count { return .Some(place_of(a, n + step, across).child("hit")) }
+            if !back && step > 1 && n / across < (count - 1) / across { return .Some(place_of(a, count - 1, across).child("hit")) }
+            if back && k > 0 {
+                let (other, last) = areas[k - 1]
+                return .Some(place_of(other, last - 1, columns_of(other, columns)).child("hit"))
+            }
+            if !back && k + 1 < areas.len() {
+                let (other, _) = areas[k + 1]
+                return .Some(place_of(other, 0, columns_of(other, columns)).child("hit"))
+            }
+        }
+    }
+    .None
+}
+
+/// What a dragged card is over now. Blood forgets this before it reports the release, so each move saves it.
+priv fn under_pointer(s: life.App, mut v: ui.View<life.Msg>, columns: u64) -> Option<life.Target> {
+    let .Some(drag) = s.drag else { return .None }
+    let dock = ui.key("window").child("dock").child("panel")
+    for a in life.areas() {
+        if v.hover_within(dock.child(a.wire())) { return .Some(life.Target.End(a)) }
+        let found = found_in(s, a)
+        let across = columns_of(a, columns)
+        for n in 0..found.len() {
+            let item = s.store.items[found[n]]
+            if v.hover_within(place_of(a, n, across)) && !s.is_held(item.id) { return .Some(life.Target.Card(item.id.clone())) }
+        }
+    }
+    .None
+}
+
+/// The name of the dragged card, right above the pointer so the place it would land stays in sight.
+priv fn ghost(s: life.App, mut v: ui.View<life.Msg>, width: f32) {
+    let .Some(drag) = s.drag else { return }
+    let .Some(item) = s.store.find(drag.id) else { return }
+    let count = s.group(drag.id).len()
+    let text = if count == 1 { one_line(item.title, 220.0) } else { "$count items" }
+    let w = life.measure(text, life.FACE_STRONG, 14.0) + 26.0
+    let left = std.num.max(8.0, std.num.min(drag.x - 20.0, width - w - 8.0))
+    let at = v.style(ui.Style { overlay: true, blocks_input: false, pad: ui.Insets { left, top: std.num.max(0.0, drag.y - 52.0), right: 0.0, bottom: 0.0 } })
+    v.col("ghost", ui.Box { style: at, w: .Fill, h: .Fill }) { mut v =>
+        v.decorative()
+        let box = v.style(ui.Style { overlay: true, blocks_input: false, bg: .Some(rgb(0x2b2c2fu32)), border_w: 1.0, border: .Some(rgb(AMBER)), radius: 6.0, pad: ui.Insets.xy(12.0, 9.0), shadow_blur: 18.0, shadow_dy: 8.0, shadow_alpha: 0.45 })
+        v.row("card", ui.Box { style: box, w: .Fixed(w), h: .Fixed(40.0) }) { mut v =>
+            v.decorative()
+            say(mut v, "title", text, 14.0, life.FACE_STRONG, WHITE)
+        }
+    }
+}
+
+/// The first line of `text` at 14 points, with dots when there is more.
+priv fn one_line(text: str, width: f32) -> str {
+    let parts = life.lines(text, life.FACE_STRONG, 14.0, width)
+    if parts.len() > 1 { "${parts[0]}..." } else { text.clone() }
+}
+
+/// The six areas along the bottom while a card is dragged, so it can go to an area that is out of sight or empty.
+priv fn dock(s: life.App, mut v: ui.View<life.Msg>, width: f32) {
+    let at = v.style(arriving(s.still, 24.0, ui.motion.SWIFT.enter, ui.Style { overlay: true, blocks_input: false, pad: ui.Insets { left: 16.0, top: 16.0, right: 16.0, bottom: 16.0 + s.bottom } }))
+    v.col("dock", ui.Box { style: at, w: .Fill, h: .Fill, align: .Center, justify: .End }) { mut v =>
+        v.key(.Escape, ui.Mods {}, life.Msg.Refuse)
+        let panel = v.style(ui.Style { overlay: true, blocks_input: false, bg: .Some(rgb(PANEL)), border_w: 1.0, border: .Some(rgb(EDGE)), radius: 10.0, pad: ui.Insets.all(8.0), shadow_blur: 18.0, shadow_dy: 6.0, shadow_alpha: 0.4 })
+        let w = std.num.min(640.0, width - 32.0)
+        v.row("panel", ui.Box { style: panel, w: .Fixed(w), h: .Fixed(72.0), gap: 6.0 }) { mut v =>
+            for a in life.areas() {
+                let on = s.drag is .Some(d) && d.target is .Some(life.Target.End(x)) && x == a
+                v.stack(a.wire(), ui.Box { h: .Fill }) { mut v =>
+                    let st = v.style(ui.Style { font: ui.Font.sized(0.0, life.FACE_TEXT), bg: .Some(rgb(if on { AMBER } else { INSET })), radius: 6.0, pad: ui.Insets.zero() })
+                    v.button_box("hit", "Move to ${a.name()}", .Fill, .Fill, st, life.Msg.CloseMenu)
+                    v.col("face", ui.Box { h: .Fill, gap: 2.0, align: .Center, justify: .Center }) { mut v =>
+                        v.decorative()
+                        glyph(mut v, "icon", icon_of(a), 18.0, if on { DARK } else { ink_of(a) })
+                        say(mut v, "name", a.name(), 12.0, life.FACE_STRONG, if on { DARK } else { LIGHT })
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn section(s: life.App, mut v: ui.View<life.Msg>, a: life.Area, columns: u64, width: f32, tap: f32, over: Option<life.Target>) {
+    let found = found_in(s, a)
+    if found.is_empty() && s.shown is .Cards { return }
+    v.col(a.wire(), ui.Box { gap: 12.0 }) { mut v =>
+        v.row("head", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            glyph(mut v, "icon", icon_of(a), 18.0, ink_of(a))
+            say(mut v, "name", a.name(), 18.0, life.FACE_TITLE, WHITE)
+            let pill = v.style(ui.Style { bg: .Some(rgb(CARD)), border_w: 1.0, border: .Some(rgb(LINE)), radius: 13.0 })
+            v.row("count", ui.Box { style: pill, w: .Fixed(std.num.max(26.0, life.measure("${found.len()}", life.FACE_CODE, 12.0) + 14.0)), h: .Fixed(26.0), align: .Center, justify: .Center }) { mut v =>
+                say(mut v, "n", "${found.len()}", 12.0, life.FACE_CODE, 0xc4c4c9u32)
+            }
+            v.spacer("push", .Fill, .Fixed(1.0))
+            let label = "Add to ${a.name()}"
+            action(mut v, "add", life.ICON_ADD, label, label, Look { w: life.measure(label, life.FACE_STRONG, 13.0) + 38.0, h: tap, bg: .None, line: .None, fg: LIGHT, icon: LIGHT }, life.Msg.New(a))
+        }
+        if found.is_empty() {
+            let text = if s.count_in(a) == 0 { "Nothing in ${a.name()} yet." } else { "No item here matches the filter." }
+            say(mut v, "empty", text, 14.0, life.FACE_TEXT, GREY)
+        }
+        let at: u64 = 0
+        while at < found.len() {
+            v.row_ix(at, ui.Box { gap: 16.0 }) { mut v =>
+                for c in 0..columns {
+                    v.col_ix(c, ui.Box { w: .Fixed(width) }) { mut v => if at + c < found.len() { card(s, mut v, s.store.items[found[at + c]], width, tap, columns, over, life.roman(at + c + 1)) } }
+                }
+            }
+            at += columns
+        }
+    }
+}
+
+/// The state of the queue. It says as much as fits in `room`, and only shows its icon when no word does.
+priv fn sync_pill(s: life.App, mut v: ui.View<life.Msg>, room: f32) {
+    let waiting = s.store.waiting()
+    let (icon, text, ink) = match s.store.status {
+        .Loading => (life.ICON_SYNC, "Loading", GREY)
+        .Synced => (life.ICON_SYNC, "Synced", GREEN)
+        .Saving => (life.ICON_SYNC, "Saving", PEACH)
+        .Offline => (life.ICON_CLOUD_OFF, if waiting > 0 { "Offline, $waiting to save" } else { "Offline" }, PEACH)
+        .SignedOut => (life.ICON_CLOUD_OFF, "Signed out", ROSE)
+    }
+    let word = fitting(if s.store.status is .Offline { [text.clone(), "Offline"] } else { [text.clone()] }, life.FACE_CODE, 12.0, room - 36.0)
+    let w = if word.is_empty() { 26.0 } else { life.measure(word, life.FACE_CODE, 12.0) + 36.0 }
+    v.stack("sync", ui.Box { w: .Fixed(w), h: .Fixed(26.0) }) { mut v =>
+        let id = v.scope_id().child("hit")
+        let pill = v.style(ui.Style { font: ui.Font.sized(0.0, life.FACE_TEXT), bg: .Some(rgb(CARD)), border_w: 1.0, border: .Some(rgb(LINE)), radius: 13.0, focus_for: id, pad: ui.Insets.zero() })
+        match s.store.status {
+            .Offline => v.button_box("hit", "$text. Try again", .Fill, .Fill, pill, life.Msg.Retry)
+            _ => v.rect("hit", ui.Box { style: pill, w: .Fill, h: .Fill })
+        }
+        v.row("face", ui.Box { h: .Fill, gap: 4.0, align: .Center, justify: .Center }) { mut v =>
+            glyph(mut v, "icon", icon, 12.0, ink)
+            if !word.is_empty() { say(mut v, "text", word, 12.0, life.FACE_CODE, ink) }
+        }
+    }
+}
+
+priv fn header(s: life.App, mut v: ui.View<life.Msg>, wide: bool, side: f32, tap: f32, room: f32) {
+    let pad = v.style(ui.Style { pad: ui.Insets.xy(side, 0.0) })
+    v.row("header", ui.Box { style: pad, h: .Fixed(76.0), align: .Center, gap: if wide { 12.0 } else { 8.0 } }) { mut v =>
+        if wide {
+            let tile = v.style(ui.Style { bg: .Some(rgb(CARD)), border_w: 1.0, border: .Some(rgb(LINE)), radius: 7.0 })
+            v.row("tile", ui.Box { style: tile, w: .Fixed(40.0), h: .Fixed(40.0), align: .Center, justify: .Center }) { mut v => glyph(mut v, "icon", life.ICON_INBOX, 20.0, PEACH) }
+        }
+        say(mut v, "name", "Life Dashboard", if wide { 36.0 } else { 20.0 }, life.FACE_TITLE, WHITE)
+        sync_pill(s, mut v, if wide { 240.0 } else { room - life.measure("Life Dashboard", life.FACE_TITLE, 20.0) - tap * 2.0 - 32.0 })
+        v.spacer("push", .Fill, .Fixed(1.0))
+        if wide {
+            action(mut v, "help", life.ICON_HELP, "How it works", "How it works", Look { w: 134.0, h: 36.0 }, life.Msg.Help(true))
+            action(mut v, "new", life.ICON_ADD, "New item", "New item", Look { w: 120.0, h: 34.0, bg: .Some(AMBER), line: .Some(AMBER), fg: DARK, icon: DARK }, life.Msg.New(s.area))
+        } else {
+            action(mut v, "new", life.ICON_ADD, "", "New item", Look { w: tap, h: tap, bg: .None, line: .None, icon: AMBER }, life.Msg.New(s.area))
+        }
+        let size = if wide { 36.0 } else { tap }
+        if wide {
+            let open = s.shown is .Trash
+            action(mut v, "trash", life.ICON_DELETE, "", "Trash: ${s.store.trash.len()}", Look { w: size, h: size, line: .Some(if open { AMBER } else { EDGE }), picked: .Some(open) }, life.Msg.Show(if open { life.Shown.Cards } else { life.Shown.Trash }))
+        }
+        action(mut v, "account", life.ICON_ACCOUNT_CIRCLE, "", "Account", Look { w: size, h: size, bg: if wide { .Some(CARD) } else { .None }, line: if wide { .Some(EDGE) } else { .None } }, life.Msg.Toggle(.Account))
+    }
+    rule(mut v, "header-rule")
+}
+
+priv fn choice(mut v: ui.View<life.Msg>, key: str, name: str, label: str, w: f32, tap: f32, open: bool, still: bool, move toggle: life.Msg, options: Vec<str>, picked: u64, pick: |u64| -> life.Msg) {
+    v.col(key, ui.Box { w: .Fixed(w), h: .Fixed(tap), gap: 4.0 }) { mut v =>
+        v.stack("trigger", ui.Box { h: .Fixed(tap) }) { mut v =>
+            let id = v.scope_id().child("hit")
+            let hit = v.style(ui.Style { font: ui.Font.sized(0.0, life.FACE_TEXT), bg: .Some(rgb(INSET)), hover_bg: .Some(rgb(lit(.Some(INSET), false))), pressed_bg: .Some(rgb(lit(.Some(INSET), true))), border_w: 1.0, border: .Some(rgb(EDGE)), radius: 7.0, focus_for: id, pad: ui.Insets.zero() })
+            v.button_box("hit", "$name: $label", .Fill, .Fill, hit, move toggle)
+            v.describe(if open { ui.EXPANDED } else { 0u8 }, "")
+            let pad = v.style(ui.Style { pad: ui.Insets.xy(12.0, 0.0) })
+            v.row("face", ui.Box { style: pad, h: .Fill, align: .Center }) { mut v =>
+                v.decorative()
+                say(mut v, "label", label, 13.0, life.FACE_STRONG, WHITE)
+                v.spacer("push", .Fill, .Fixed(1.0))
+                glyph(mut v, "arrow", life.ICON_EXPAND_MORE, 14.0, GREY)
+            }
+        }
+        if open {
+            let menu = v.style(arriving(still, -4.0, ui.motion.SWIFT.exit, ui.Style { bg: .Some(rgb(PANEL)), border_w: 1.0, border: .Some(rgb(EDGE)), radius: 7.0, pad: ui.Insets.all(4.0), shadow_blur: 10.0, shadow_dy: 4.0, shadow_alpha: 0.3, overlay: true, blocks_input: false }))
+            v.col("menu", ui.Box { style: menu, w: .Fixed(w), h: .Hug, gap: 2.0 }) { mut v =>
+                v.key(.Escape, ui.Mods {}, pick(picked))
+                for i in 0..options.len() {
+                    v.row_ix(i, ui.Box { h: .Fixed(std.num.max(30.0, tap)) }) { mut v =>
+                        let id = v.scope_id().child("item")
+                        let st = v.style(ui.Style { font: ui.Font.sized(13.0, life.FACE_STRONG), pad: ui.Insets.xy(8.0, 6.0), radius: 4.0, bg: .Some(if i == picked { rgb(EDGE) } else { ui.Color.clear() }), hover_bg: .Some(rgb(LINE)), color: .Some(rgb(WHITE)), focus_for: id })
+                        v.button_box("item", options[i], .Fill, .Fill, st, pick(i))
+                        v.describe(if i == picked { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn choices(s: life.App, mut v: ui.View<life.Msg>, tap: f32, area_w: f32, level_w: f32) {
+    let names: Vec<str> = []
+    let picked: u64 = 0
+    for i in 0..life.areas().len() { names.push(life.areas()[i].name()); if life.areas()[i] == s.area { picked = i } }
+    choice(mut v, "area", "Area", s.area.name(), area_w, tap, s.menu is .Some(m) && m == life.Menu.Area, s.still, life.Msg.Toggle(.Area), names, picked, |i| life.Msg.PickArea(life.areas()[i]))
+    let levels: Vec<str> = []
+    let level: u64 = 0
+    for i in 0..life.priorities().len() {
+        levels.push(if i == 0 { "No priority" } else { life.priorities()[i].name() })
+        if life.priorities()[i] == s.priority { level = i }
+    }
+    choice(mut v, "priority", "Priority", levels[level], level_w, tap, s.menu is .Some(m) && m == life.Menu.Priority, s.still, life.Msg.Toggle(.Priority), levels, level, |i| life.Msg.PickPriority(life.priorities()[i]))
+}
+
+/// The id of the quick dump field, so a button can move the keyboard to it.
+priv fn dump_field() -> ui.Id {
+    body_id().child("dump").child("line").child("entry").child("text")
+}
+
+/// The id of the filter field.
+priv fn find_field(wide: bool) -> ui.Id {
+    body_id().child("find").child(if wide { "bar" } else { "filters" }).child("find-box").child("find")
+}
+
+priv fn dump(s: life.App, mut v: ui.View<life.Msg>, wide: bool, tap: f32, width: f32) {
+    let box = v.style(ui.Style { bg: .Some(rgb(CARD)), border_w: 1.0, border: .Some(rgb(LINE)), radius: 5.0, pad: ui.Insets.xy(16.0, 12.0) })
+    let size: f32 = if wide { 14.0 } else { 16.0 }
+    v.col("dump", ui.Box { style: box, gap: 8.0 }) { mut v =>
+        v.row("line", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            glyph(mut v, "icon", life.ICON_BOLT, 20.0, PEACH)
+            v.stack("entry", ui.Box { h: .Fixed(std.num.max(34.0, tap)) }) { mut v =>
+                let blank = hinted(s, v, "text", s.draft)
+                if blank {
+                    let hint = if width >= 1040.0 { "Quick dump to Life Inbox (e.g. 'Buy coffee filters' or 'Idea: habit streak widget')..." } else if wide { "Quick dump to Life Inbox (e.g. 'Buy coffee filters')..." } else if width >= 360.0 { "Quick dump to Life Inbox..." } else { "Quick dump..." }
+                    let pad = v.style(hint_style(ui.Insets.xy(8.0, 0.0)))
+                    v.row("hint", ui.Box { style: pad, h: .Fill, align: .Center }) { mut v =>
+                        v.decorative()
+                        say(mut v, "text", hint, size, life.FACE_TEXT, GREY)
+                    }
+                }
+                let field = v.style(ui.Style { bg: .Some(ui.Color.clear()), font: ui.Font.sized(size, life.FACE_TEXT), color: .Some(typed(blank)), caret_ink: .Some(caret(s)), radius: 6.0, pad: ui.Insets.xy(8.0, if wide { 8.0 } else { 11.0 }) })
+                v.field("text", "Quick dump to Life Inbox", s.draft, ui.FieldSpec { h: .Fill, style: field }, |move t| life.Msg.Draft(move t))
+                v.on_key(.Enter, ui.Mods {}, life.Msg.AddTyped)
+                if s.draft.is_empty() && s.undo is .Some(_) { v.on_key(.Char { ch: 122 }, ui.Mods { cmd: true }, life.Msg.Undo) }
+            }
+            if wide {
+                choices(s, mut v, 27.0, 100.0, 118.0)
+                action(mut v, "add", "", "Add to inbox", "Add to inbox", Look { w: 113.0, h: 34.0, bg: .Some(AMBER), line: .Some(AMBER), fg: DARK }, life.Msg.Add)
+            } else {
+                action(mut v, "add", "", "Add", "Add to inbox", Look { w: 64.0, h: tap, bg: .Some(AMBER), line: .Some(AMBER), fg: DARK }, life.Msg.Add)
+            }
+        }
+        if !wide {
+            let half = (width - side_of(width) * 2.0 - 34.0 - 8.0) / 2.0
+            v.row("choices", ui.Box { align: .Center, gap: 8.0 }) { mut v => choices(s, mut v, tap, half, half) }
+        }
+        let n = s.found.len()
+        let label = if n == 0 { "Empty your head" } else { "Review ${count_items(n)}" }
+        v.row("more", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            let ask = if n == 0 { "A lot on your mind? Write it all down and have it sorted." } else { "Your text is sorted. Nothing is added yet." }
+            let hint = fitting([ask.clone(), if n == 0 { "A lot on your mind?" } else { "Not added yet" }], life.FACE_TEXT, 13.0, width - side_of(width) * 2.0 - 34.0 - 8.0 - life.measure(label, life.FACE_STRONG, 13.0) - 46.0)
+            if !hint.is_empty() { say(mut v, "text", hint, 13.0, life.FACE_TEXT, GREY) }
+            v.spacer("push", .Fill, .Fixed(1.0))
+            action(mut v, "sort", life.ICON_BOLT, label, label, Look { w: life.measure(label, life.FACE_STRONG, 13.0) + 46.0, h: std.num.max(34.0, tap), bg: .Some(INSET), fg: PEACH, icon: PEACH }, life.Msg.Dump)
+        }
+    }
+}
+
+priv fn tab(s: life.App, mut v: ui.View<life.Msg>, area: Option<life.Area>, tap: f32) {
+    let picked = match area { .None => s.shown is .Cards, .Some(a) => s.shown is .Only(x) && x == a }
+    let (icon, name, ink) = match area { .None => (life.ICON_GRID_VIEW, "Cards", LIGHT), .Some(a) => (icon_of(a), a.name(), ink_of(a)) }
+    let w = life.measure(name, life.FACE_STRONG, 13.0) + 47.0
+    let look = if picked { Look { w, h: tap, bg: .Some(AMBER), line: .Some(AMBER), fg: DARK, icon: DARK, round: tap / 2.0, picked: .Some(true) } } else { Look { w, h: tap, line: .Some(LINE), fg: LIGHT, icon: ink, round: tap / 2.0, picked: .Some(false) } }
+    action(mut v, name, icon, name, name, look, life.Msg.Show(match area { .None => life.Shown.Cards, .Some(a) => life.Shown.Only(a) }))
+}
+
+priv fn find(s: life.App, mut v: ui.View<life.Msg>, w: ui.Sizing, tap: f32, size: f32) {
+    v.stack("find-box", ui.Box { w, h: .Fixed(tap) }) { mut v =>
+        let blank = hinted(s, v, "find", s.filter)
+        let st = v.style(ui.Style { font: ui.Font.sized(size, life.FACE_TEXT), color: .Some(typed(blank)), caret_ink: .Some(caret(s)), bg: .Some(rgb(0x1a1b1du32)), border_w: 1.0, border: .Some(rgb(EDGE)), radius: 6.0, pad: ui.Insets { left: 33.0, top: (tap - size * 1.4) / 2.0, right: 10.0, bottom: (tap - size * 1.4) / 2.0 } })
+        v.field("find", "Filter items", s.filter, ui.FieldSpec { w: .Fill, h: .Fill, style: st }, |move t| life.Msg.Filter(move t))
+        v.on_key(.Escape, ui.Mods {}, life.Msg.Back)
+        let pad = v.style(hint_style(ui.Insets.xy(12.0, 0.0)))
+        v.row("hint", ui.Box { style: pad, h: .Fill, align: .Center, gap: 3.0 }) { mut v =>
+            v.decorative()
+            glyph(mut v, "icon", life.ICON_SEARCH, 16.0, GREY)
+            if blank { say(mut v, "text", "Filter items...", size, life.FACE_TEXT, GREY) }
+        }
+    }
+}
+
+priv fn only(s: life.App, mut v: ui.View<life.Msg>, tap: f32) {
+    let on = s.only_prioritized
+    action(mut v, "only", life.ICON_FLAG, "Prioritized only", "Prioritized only", Look { w: 137.0, h: tap, bg: .Some(if on { 0x3f2c14u32 } else { CARD }), line: .Some(if on { AMBER } else { LINE }), fg: LIGHT, icon: PEACH, round: tap / 2.0, picked: .Some(on) }, life.Msg.OnlyPrioritized)
+}
+
+priv fn bar(s: life.App, mut v: ui.View<life.Msg>, wide: bool, room: f32) {
+    if wide {
+        v.row("bar", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            tab(s, mut v, .None, 35.0)
+            for a in life.areas() { tab(s, mut v, .Some(a), 35.0) }
+            v.spacer("push", .Fill, .Fixed(1.0))
+            find(s, mut v, .Fixed(if room >= 1060.0 { 206.0 } else { 130.0 }), 28.0, 13.0)
+            only(s, mut v, 26.0)
+        }
+    } else {
+        let all: Vec<Option<life.Area>> = [.None]
+        for a in life.areas() { all.push(.Some(a)) }
+        let at: u64 = 0
+        let line: u64 = 0
+        v.col("tabs", ui.Box { gap: 8.0 }) { mut v =>
+            while at < all.len() {
+                v.row_ix(line, ui.Box { gap: 8.0 }) { mut v =>
+                    let left = room
+                    while at < all.len() {
+                        let name = match all[at] { .None => "Cards", .Some(a) => a.name() }
+                        let w = life.measure(name, life.FACE_STRONG, 13.0) + 47.0
+                        if w > left && left < room { break }
+                        tab(s, mut v, all[at], 44.0)
+                        left -= w + 8.0
+                        at += 1
+                    }
+                }
+                line += 1
+            }
+        }
+        v.row("filters", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            find(s, mut v, .Fill, 44.0, 16.0)
+            only(s, mut v, 44.0)
+        }
+    }
+    rule(mut v, "bar-rule")
+}
+
+/// The switch between the person's own list and the family's, and who can see the one on screen.
+priv fn whose(s: life.App, mut v: ui.View<life.Msg>, room: f32, tap: f32) {
+    let family = s.list is .Family
+    v.col("whose", ui.Box { gap: 8.0 }) { mut v =>
+        picks(mut v, "lists", ["Mine (${s.count_on(.Mine)})", "Family (${s.count_on(.Family)})"], [], [], if family { 1 } else { 0 }, room, std.num.max(35.0, tap), |i| life.Msg.ShowList(if i == 1 { life.List.Family } else { life.List.Mine }))
+        let names = ""
+        for other in s.store.others { names = if names.is_empty() { other.name.clone() } else { "$names, ${other.name}" } }
+        paragraph(mut v, "who", if family { "You and $names see these, and either of you can mark them done." } else { "Only you can see these." }, 14.0, life.FACE_TEXT, GREY, room)
+    }
+}
+
+priv fn note(mut v: ui.View<life.Msg>, key: str, title: str, text: str, room: f32) {
+    v.col(key, ui.Box { gap: 6.0 }) { mut v =>
+        paragraph(mut v, "title", title, 16.0, life.FACE_STRONG, WHITE, room)
+        paragraph(mut v, "text", text, 14.0, life.FACE_TEXT, GREY, room)
+    }
+}
+
+priv fn count_items(n: u64) -> str { if n == 1 { "1 item" } else { "$n items" } }
+
+/// The name of a page that stands in place of the list, with the way back to it.
+priv fn page_head(mut v: ui.View<life.Msg>, title: str, tap: f32) {
+    v.row("head", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
+        action(mut v, "back", life.ICON_UNDO, "Back", "Back", Look { w: 78.0, h: std.num.max(34.0, tap), fg: LIGHT, icon: LIGHT }, life.Msg.Show(.Cards))
+        say(mut v, "title", title, 24.0, life.FACE_TITLE, WHITE)
+    }
+}
+
+/// Why an item the AI found has its priority.
+priv fn reason(f: life.Found) -> str {
+    if f.chosen { return "You chose this priority" }
+    if f.words.area is .Idea { return "Ideas start without a priority" }
+    if f.words.area is .Journal { return "A journal entry has no priority" }
+    if f.goal.is_empty() { "Not tied to a goal" } else { "Helps your goal: ${f.goal}" }
+}
+
+/// What the AI found in a dump, to look over before any of it is saved.
+priv fn review(s: life.App, mut v: ui.View<life.Msg>, room: f32, tap: f32) {
+    let w = std.num.min(room, READING)
+    let inner = w - 34.0
+    let h = std.num.max(34.0, tap)
+    v.col("review", ui.Box { w: .Fixed(w), gap: 12.0 }) { mut v =>
+        page_head(mut v, "${count_items(s.found.len())} found", tap)
+        paragraph(mut v, "why", "Change anything that looks wrong. Nothing is saved until you add it.", 14.0, life.FACE_TEXT, GREY, w)
+        for n in 0..s.found.len() {
+            let f = s.found[n]
+            let e = f.words
+            let box = v.style(ui.Style { bg: .Some(rgb(CARD)), border_w: 1.0, border: .Some(rgb(LINE)), radius: 5.0, pad: ui.Insets.all(16.0) })
+            v.col_ix(n, ui.Box { style: box, gap: 10.0 }) { mut v =>
+                paragraph(mut v, "title", e.title, 15.0, life.FACE_STRONG, WHITE, inner)
+                if !e.notes.is_empty() { paragraph(mut v, "notes", e.notes, 14.0, life.FACE_TEXT, GREY, inner) }
+                v.row("chips", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                    glyph(mut v, "icon", icon_of(e.area), 16.0, ink_of(e.area))
+                    tag(mut v, "area", e.area.name(), LIGHT)
+                    if !(e.level is .Unset) { tag(mut v, "level", e.level.name(), LIGHT) }
+                    if !(e.priority is .Open) { chip(mut v, e.priority) }
+                }
+                paragraph(mut v, "reason", reason(f), 14.0, life.FACE_TEXT, LIGHT, inner)
+                v.row("ends", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                    if s.has_family() {
+                        let label = if e.shared { "Shared" } else if f.hint { "Share with family?" } else { "Only you" }
+                        action(mut v, "share", if e.shared { life.ICON_CHECK_CIRCLE } else { "" }, label, "Share with family: ${e.title}", Look { w: life.measure(label, life.FACE_STRONG, 13.0) + if e.shared { 46.0 } else { 26.0 }, h, bg: .Some(INSET), line: .Some(if e.shared { SKY } else { EDGE }), fg: if e.shared || f.hint { SKY } else { GREY }, icon: SKY, picked: .Some(e.shared) }, life.Msg.ShareFound(n, !e.shared))
+                    }
+                    v.spacer("push", .Fill, .Fixed(1.0))
+                    action(mut v, "drop", "", "Leave out", "Leave out: ${e.title}", Look { w: 80.0, h, bg: .None, line: .None, fg: GREY }, life.Msg.DropFound(n))
+                    action(mut v, "change", "", "Change", "Change: ${e.title}", Look { w: 72.0, h, bg: .Some(INSET), fg: LIGHT }, life.Msg.ChangeFound(n))
+                }
+            }
+        }
+    }
+}
+
+/// The style of a one-line field on a page.
+priv fn line_style(s: life.App, blank: bool) -> ui.Style {
+    ui.Style { font: ui.Font.sized(16.0, life.FACE_TEXT), color: .Some(typed(blank)), caret_ink: .Some(caret(s)), bg: .Some(rgb(INSET)), border_w: 1.0, border: .Some(rgb(EDGE)), pressed_border: .Some(rgb(AMBER)), radius: 7.0, pad: ui.Insets.xy(12.0, 11.0) }
+}
+
+priv fn line_hint(mut v: ui.View<life.Msg>, blank: bool, hint: str, room: f32) {
+    if !blank { return }
+    let pad = v.style(hint_style(ui.Insets.xy(12.0, 0.0)))
+    v.row("hint", ui.Box { style: pad, h: .Fill, align: .Center }) { mut v =>
+        v.decorative()
+        say(mut v, "text", fitting([hint.clone(), "Your goal"], life.FACE_TEXT, 16.0, room - 26.0), 16.0, life.FACE_TEXT, GREY)
+    }
+}
+
+priv fn goal_field(n: u64) -> ui.Id { body_id().child("settings").child("goals").index(n).child("box").child("text") }
+
+priv fn key_field() -> ui.Id { body_id().child("settings").child("ai").child("box").child("text") }
+
+priv fn token_field() -> ui.Id { body_id().child("settings").child("notion").child("box").child("text") }
+
+priv fn goals(s: life.App, mut v: ui.View<life.Msg>, w: f32, h: f32) {
+    let hints: [str; 5] = ["Launch my app this quarter", "Get healthier", "More time with family", "Save for a house", "Learn something new"]
+    v.col("goals", ui.Box { gap: 12.0 }) { mut v =>
+        say(mut v, "title", "My goals", 18.0, life.FACE_TITLE, WHITE)
+        paragraph(mut v, "why", "Sorting judges priority by these. The first one counts most. Only you can see them.", 14.0, life.FACE_TEXT, GREY, w)
+        for n in 0..s.goals.len() {
+            let goal = s.goals[n]
+            v.row_ix(n, ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                v.row("place", ui.Box { w: .Fixed(12.0) }) { mut v => say(mut v, "number", "${n + 1}", 16.0, life.FACE_TITLE, PEACH) }
+                v.stack("box", ui.Box { h: .Fixed(44.0) }) { mut v =>
+                    let blank = hinted(s, v, "text", goal)
+                    let st = v.style(line_style(s, blank))
+                    v.field("text", "Goal ${n + 1}", goal, ui.FieldSpec { w: .Fill, h: .Fill, style: st }, |move t| life.Msg.Goal(n, move t))
+                    v.on_key(.Enter, ui.Mods {}, life.Msg.SaveGoals)
+                    line_hint(mut v, blank, hints[n % 5], w - 130.0)
+                }
+                if n > 0 { action(mut v, "up", life.ICON_ARROW_UPWARD, "", "Move goal ${n + 1} up", Look { w: 44.0, h: 44.0, fg: LIGHT, icon: LIGHT }, life.Msg.RaiseGoal(n)) }
+                action(mut v, "drop", life.ICON_DELETE, "", "Remove goal ${n + 1}", Look { w: 44.0, h: 44.0, bg: .None, line: .None, icon: GREY }, life.Msg.DropGoal(n))
+            }
+        }
+        v.row("ends", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            if s.goals.len() < life.MAX_GOALS { action(mut v, "add", life.ICON_ADD, "Add a goal", "Add a goal", Look { w: 116.0, h, fg: LIGHT, icon: LIGHT }, life.Msg.AddGoal) } else { say(mut v, "most", "Five is the most.", 13.0, life.FACE_TEXT, GREY) }
+            v.spacer("push", .Fill, .Fixed(1.0))
+            if s.goals_typed { action(mut v, "save", "", "Save goals", "Save goals", Look { w: 100.0, h, bg: .Some(AMBER), line: .Some(AMBER), fg: DARK }, life.Msg.SaveGoals) }
+        }
+    }
+}
+
+/// "a", "a and b" or "a, b and c".
+priv fn listed(names: Vec<str>) -> str {
+    let out = ""
+    for i in 0..names.len() { out = if i == 0 { names[0].clone() } else if i + 1 == names.len() { "$out and ${names[i]}" } else { "$out, ${names[i]}" } }
+    out
+}
+
+/// What a database has no column for, in the words of the app.
+priv fn stays_here(source: life.Source) -> str {
+    let names: Vec<str> = []
+    let is_inside = false
+    for part in source.missing { if part == "notes" { is_inside = true } else { names.push(if part == "area" { "category" } else if part == "done" { "whether it is done" } else { part.clone() }) } }
+    let stays = if names.is_empty() { "" } else { "This database has no column for ${listed(names)}, so that stays in the app." }
+    if !is_inside { stays } else if stays.is_empty() { "Notes go inside each new page." } else { "$stays Notes go inside each new page." }
+}
+
+/// How to connect, and the field for the token.
+priv fn notion_connect(s: life.App, mut v: ui.View<life.Msg>, w: f32, h: f32) {
+    paragraph(mut v, "how", "Make a personal access token in Notion with the Notion API capability, then paste it here.", 14.0, life.FACE_TEXT, LIGHT, w)
+    v.row("open", ui.Box {}) { mut v => action(mut v, "page", "", "Get a token from Notion", "Get a token from Notion", Look { w: 178.0, h, fg: PEACH }, life.Msg.TokenPage) }
+    v.stack("box", ui.Box { h: .Fixed(44.0) }) { mut v =>
+        let blank = hinted(s, v, "text", s.token)
+        let st = v.style(line_style(s, blank))
+        v.field("text", "Notion token", s.token, ui.FieldSpec { w: .Fill, h: .Fill, style: st }, |move t| life.Msg.Token(move t))
+        v.on_key(.Enter, ui.Mods {}, life.Msg.SaveToken)
+        line_hint(mut v, blank, "ntn_...", w)
+    }
+    v.row("ends", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+        paragraph(mut v, "safe", "It opens what you can open in Notion. It is stored encrypted and never shown again.", 13.0, life.FACE_TEXT, GREY, w - 108.0)
+        v.spacer("push", .Fill, .Fixed(1.0))
+        if s.is_connecting() { say(mut v, "wait", "Checking...", 13.0, life.FACE_STRONG, GREY) } else if !s.token.trim().is_empty() { action(mut v, "save", "", "Connect", "Connect Notion", Look { w: 92.0, h, bg: .Some(AMBER), line: .Some(AMBER), fg: DARK }, life.Msg.SaveToken) }
+    }
+}
+
+/// The list of databases, a few at a time.
+priv fn source_choice(s: life.App, mut v: ui.View<life.Msg>, w: f32) {
+    let first = s.first_source
+    let last = std.num.min(first + life.SOURCES_SHOWN, s.sources.len())
+    let names: Vec<str> = []
+    let picked: u64 = life.SOURCES_SHOWN + 2
+    for n in first..last { names.push(one_line(s.sources[n].name, w - 40.0)); if n == s.picked_source { picked = n - first } }
+    let has_more = s.sources.len() > life.SOURCES_SHOWN
+    if has_more { names.push(if last < s.sources.len() { "More databases" } else { "Back to the first ones" }) }
+    names.push("Make a new database in Notion")
+    let shown = last - first
+    let label = if s.source() is .Some(source) { one_line(source.name, w - 60.0) } else { "Choose a database" }
+    choice(mut v, "source", "Database", label, w, 44.0, s.menu is .Some(m) && m == life.Menu.Source, s.still, life.Msg.Toggle(.Source), names, picked, |i| if i < shown { life.Msg.PickSource(first + i) } else if has_more && i == shown { life.Msg.MoreSources } else { life.Msg.NewSource })
+}
+
+/// What a move would do, does, or did.
+priv fn move_card(m: life.Move, mut v: ui.View<life.Msg>, w: f32, h: f32) {
+    let inner = w - 34.0
+    let n = m.count()
+    let box = v.style(ui.Style { bg: .Some(rgb(CARD)), border_w: 1.0, border: .Some(rgb(LINE)), radius: 5.0, pad: ui.Insets.all(16.0) })
+    v.col("move", ui.Box { style: box, gap: 10.0 }) { mut v =>
+        say(mut v, "title", if m.out { "From here to Notion" } else { "From Notion to here" }, 15.0, life.FACE_STRONG, WHITE)
+        let state = match m.stage {
+            .Looking => if n == 0 { "Looking at what would change..." } else { "Looking at what would change. ${count_items(n)} so far..." }
+            .Ready => if n == 0 { "Nothing to move. Both sides already match." } else { "${m.fresh} new, ${m.changed} changed, 0 deleted" }
+            .Moving => "${if m.out { "Sending" } else { "Bringing in" }} ${std.num.min(n + 1, m.of)} of ${m.of}..."
+            .Finished => if m.out { "${count_items(n)} sent to Notion." } else { "${count_items(n)} brought in." }
+        }
+        paragraph(mut v, "state", state, 15.0, life.FACE_TEXT, if m.stage is .Finished { GREEN } else { WHITE }, inner)
+        if m.stage is .Ready && n > 0 {
+            let names = m.names.clone()
+            if n > names.len() { names.push("${n - names.len()} more") }
+            paragraph(mut v, "names", listed(names), 14.0, life.FACE_TEXT, LIGHT, inner)
+        }
+        if m.left > 0 && !(m.stage is .Looking) { paragraph(mut v, "left", "${count_items(m.left)} left as ${if m.left == 1 { "it is" } else { "they are" }}: changed on both sides, removed in Notion, or too long to fit.", 14.0, life.FACE_TEXT, PEACH, inner) }
+        if m.stage is .Ready && n > 0 { paragraph(mut v, "why", if m.out { "Only items you added are sent. Doing this twice makes no copies." } else { "New items are private to you. Doing this twice makes no copies, and what you deleted here stays deleted." }, 14.0, life.FACE_TEXT, GREY, inner) }
+        v.row("ends", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            v.spacer("push", .Fill, .Fixed(1.0))
+            let stop = match m.stage { .Moving => "Stop", .Finished => "Close", .Ready => if n == 0 { "Close" } else { "Cancel" }, .Looking => "Cancel" }
+            action(mut v, "stop", "", stop, stop, Look { w: 76.0, h, bg: .None, line: .None, fg: LIGHT }, life.Msg.StopMove)
+            if m.stage is .Ready && n > 0 {
+                let label = if m.out { "Send ${count_items(n)}" } else { "Bring in ${count_items(n)}" }
+                action(mut v, "carry", "", label, label, Look { w: life.measure(label, life.FACE_STRONG, 13.0) + 28.0, h, bg: .Some(AMBER), line: .Some(AMBER), fg: DARK }, life.Msg.Carry)
+            }
+        }
+    }
+}
+
+priv fn notion(s: life.App, mut v: ui.View<life.Msg>, w: f32, h: f32) {
+    v.col("notion", ui.Box { gap: 12.0 }) { mut v =>
+        v.row("head", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            say(mut v, "title", "Notion", 18.0, life.FACE_TITLE, WHITE)
+            v.spacer("push", .Fill, .Fixed(1.0))
+            if s.has_notion() {
+                glyph(mut v, "icon", life.ICON_CHECK_CIRCLE, 16.0, GREEN)
+                say(mut v, "on", "Connected", 14.0, life.FACE_STRONG, GREEN)
+                action(mut v, "off", "", "Disconnect", "Disconnect Notion", Look { w: 96.0, h, bg: .None, line: .None, fg: GREY }, life.Msg.DropToken)
+            }
+        }
+        paragraph(mut v, "why", "Bring items in from Notion, or send yours there. You see what will change first, and nothing is deleted on either side.", 14.0, life.FACE_TEXT, GREY, w)
+        if !s.notion_notice.is_empty() { paragraph(mut v, "notice", s.notion_notice, 14.0, life.FACE_TEXT, ROSE, w) }
+        if !s.has_notion() { notion_connect(s, mut v, w, h); return }
+        if s.is_loading_sources() { say(mut v, "wait", "Asking Notion...", 14.0, life.FACE_TEXT, LIGHT); return }
+        let busy = s.move_now is .Some(m) && m.stage is .Moving
+        if !busy { source_choice(s, mut v, w) }
+        let .Some(source) = s.source() else {
+            v.row("again", ui.Box {}) { mut v => action(mut v, "load", "", "Look again", "Look for databases again", Look { w: 100.0, h }, life.Msg.LoadSources) }
+            return
+        }
+        if s.move_now is .Some(m) { move_card(m, mut v, w, h); return }
+        let stays = stays_here(source)
+        if !stays.is_empty() { paragraph(mut v, "stays", stays, 14.0, life.FACE_TEXT, GREY, w) }
+        if !source.area.is_empty() {
+            v.row("kind", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
+                say(mut v, "label", "Bring them in as", 14.0, life.FACE_TEXT, LIGHT)
+                let names: Vec<str> = []
+                let picked: u64 = 0
+                for i in 0..life.areas().len() { names.push(life.areas()[i].name()); if life.areas()[i] == s.source_area { picked = i } }
+                choice(mut v, "area", "Bring them in as", s.source_area.name(), 140.0, std.num.max(34.0, h), s.menu is .Some(m) && m == life.Menu.SourceArea, s.still, life.Msg.Toggle(.SourceArea), names, picked, |i| life.Msg.PickSourceArea(life.areas()[i]))
+            }
+        }
+        v.row("ends", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            action(mut v, "in", "", "Bring in from Notion", "Bring in from Notion", Look { w: 158.0, h, fg: WHITE }, life.Msg.Look(false))
+            action(mut v, "out", "", "Send to Notion", "Send to Notion", Look { w: 124.0, h, fg: WHITE }, life.Msg.Look(true))
+        }
+    }
+}
+
+priv fn settings(s: life.App, mut v: ui.View<life.Msg>, room: f32, tap: f32) {
+    let w = std.num.min(room, 640.0)
+    let h = std.num.max(34.0, tap)
+    v.col("settings", ui.Box { w: .Fixed(w), gap: 24.0 }) { mut v =>
+        page_head(mut v, "Settings", tap)
+        if s.settings is .None && !s.goals_typed {
+            if s.is_loading_settings() { note(mut v, "state", "Loading your settings", "This takes a moment.", w); return }
+            note(mut v, "state", "Can't reach the server", "Your settings show here once you are online.", w)
+            action(mut v, "again", "", "Try again", "Try again", Look { w: 92.0, h }, life.Msg.Settings)
+            return
+        }
+        goals(s, mut v, w, h)
+        if s.has_family() {
+            rule(mut v, "family-rule")
+            let names = "You"
+            for other in s.store.others { names = "$names and ${other.name}" }
+            v.col("family", ui.Box { gap: 6.0 }) { mut v =>
+                say(mut v, "title", "Family", 18.0, life.FACE_TITLE, WHITE)
+                paragraph(mut v, "names", names, 15.0, life.FACE_STRONG, WHITE, w)
+                paragraph(mut v, "why", "You see only what the other one shares. Private items, notes, goals and Trash stay with their owner.", 14.0, life.FACE_TEXT, GREY, w)
+            }
+        }
+        rule(mut v, "notion-rule")
+        notion(s, mut v, w, h)
+        rule(mut v, "ai-rule")
+        v.col("ai", ui.Box { gap: 12.0 }) { mut v =>
+            let own = s.settings is .Some(now) && now.own_key
+            say(mut v, "title", "Sorting with AI", 18.0, life.FACE_TITLE, WHITE)
+            paragraph(mut v, "why", "DeepSeek gets only the text you ask it to sort and your goals. It never gets your list or your family's items.", 14.0, life.FACE_TEXT, GREY, w)
+            if !s.key_notice.is_empty() { paragraph(mut v, "notice", s.key_notice, 14.0, life.FACE_TEXT, ROSE, w) }
+            if own {
+                v.row("own", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                    glyph(mut v, "icon", life.ICON_CHECK_CIRCLE, 16.0, GREEN)
+                    say(mut v, "text", "Using your own key", 14.0, life.FACE_STRONG, WHITE)
+                    v.spacer("push", .Fill, .Fixed(1.0))
+                    action(mut v, "drop", "", "Remove my key", "Remove my key", Look { w: 122.0, h, fg: ROSE }, life.Msg.DropKey)
+                }
+                return
+            }
+            say(mut v, "label", "Use my own DeepSeek key (optional)", 13.0, life.FACE_STRONG, GREY)
+            v.stack("box", ui.Box { h: .Fixed(44.0) }) { mut v =>
+                let blank = hinted(s, v, "text", s.key)
+                let st = v.style(line_style(s, blank))
+                v.field("text", "DeepSeek key", s.key, ui.FieldSpec { w: .Fill, h: .Fill, style: st }, |move t| life.Msg.Key(move t))
+                v.on_key(.Enter, ui.Mods {}, life.Msg.SaveKey)
+                line_hint(mut v, blank, "sk-...", w)
+            }
+            v.row("ends", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                paragraph(mut v, "safe", "It is stored encrypted on the server and never shown again.", 13.0, life.FACE_TEXT, GREY, w - 108.0)
+                v.spacer("push", .Fill, .Fixed(1.0))
+                if !s.key.trim().is_empty() { action(mut v, "save", "", "Save key", "Save key", Look { w: 92.0, h, bg: .Some(AMBER), line: .Some(AMBER), fg: DARK }, life.Msg.SaveKey) }
+            }
+        }
+    }
+}
+
+/// The done items, newest first, each with a way back.
+priv fn done(s: life.App, mut v: ui.View<life.Msg>, room: f32, tap: f32) {
+    v.col("done", ui.Box { gap: 12.0 }) { mut v =>
+        v.row("head", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            glyph(mut v, "icon", life.ICON_CHECK_CIRCLE, 18.0, GREEN)
+            say(mut v, "name", "Done", 18.0, life.FACE_TITLE, WHITE)
+        }
+        let shown: u64 = 0
+        for n in 0..s.store.done.len() {
+            let item = s.store.done[n]
+            if !s.passes(item) { continue }
+            shown += 1
+            let box = v.style(ui.Style { bg: .Some(rgb(CARD)), border_w: 1.0, border: .Some(rgb(LINE)), radius: 5.0, pad: ui.Insets.xy(16.0, 12.0) })
+            v.row_ix(n, ui.Box { style: box, align: .Center, gap: 12.0 }) { mut v =>
+                glyph(mut v, "icon", icon_of(item.area), 18.0, ink_of(item.area))
+                paragraph(mut v, "title", item.title, 15.0, life.FACE_TEXT, LIGHT, room - 214.0)
+                action(mut v, "back", life.ICON_UNDO, "Bring back", "Bring back: ${item.title}", Look { w: 116.0, h: tap, bg: .Some(INSET), fg: LIGHT, icon: LIGHT }, life.Msg.Reopen(item.id.clone()))
+            }
+            v.on_input(|move ev| pointed(s, ev, .Done(item.id.clone())))
+        }
+        if shown == 0 { say(mut v, "empty", if s.store.done.is_empty() { "Nothing done yet." } else { "No done item matches the filter." }, 14.0, life.FACE_TEXT, GREY) }
+    }
+}
+
+/// The deleted items, newest first. Each can go back to the list or be deleted for good.
+priv fn trash(s: life.App, mut v: ui.View<life.Msg>, room: f32, tap: f32) {
+    let h = std.num.max(34.0, tap)
+    v.col("trash", ui.Box { gap: 12.0 }) { mut v =>
+        v.row("head", ui.Box { align: .Center, gap: 8.0, h: .Fixed(h) }) { mut v =>
+            glyph(mut v, "icon", life.ICON_DELETE, 18.0, GREY)
+            say(mut v, "name", "Trash", 18.0, life.FACE_TITLE, WHITE)
+            v.spacer("push", .Fill, .Fixed(1.0))
+            // Emptying deletes everything, so it is not offered while a filter hides some of it.
+            if !s.store.trash.is_empty() && s.filter.trim().is_empty() && !s.only_prioritized {
+                action(mut v, "empty", "", "Empty trash", "Empty trash", Look { w: 104.0, h, fg: ROSE }, life.Msg.AskEmpty)
+            }
+        }
+        paragraph(mut v, "why", "Deleted something by accident? Put it back. Items stay here for 30 days.", 14.0, life.FACE_TEXT, GREY, room)
+        let shown: u64 = 0
+        for n in 0..s.store.trash.len() {
+            let item = s.store.trash[n]
+            if !s.passes(item) { continue }
+            shown += 1
+            let box = v.style(ui.Style { bg: .Some(rgb(CARD)), border_w: 1.0, border: .Some(rgb(LINE)), radius: 5.0, pad: ui.Insets.xy(16.0, 12.0) })
+            if room >= 600.0 {
+                v.row_ix(n, ui.Box { style: box, align: .Center, gap: 12.0 }) { mut v =>
+                    trash_words(mut v, item, room - 312.0)
+                    v.spacer("push", .Fill, .Fixed(1.0))
+                    trash_ends(mut v, item, h)
+                }
+            } else {
+                v.col_ix(n, ui.Box { style: box, gap: 8.0 }) { mut v =>
+                    v.row("words", ui.Box { align: .Center, gap: 12.0 }) { mut v => trash_words(mut v, item, room - 64.0) }
+                    v.row("ends", ui.Box { gap: 8.0 }) { mut v => trash_ends(mut v, item, h) }
+                }
+            }
+            v.on_input(|move ev| pointed(s, ev, .Trash(item.id.clone())))
+        }
+        if shown == 0 { say(mut v, "empty", if s.store.trash.is_empty() { "The trash is empty." } else { "No deleted item matches the filter." }, 14.0, life.FACE_TEXT, GREY) }
+    }
+}
+
+priv fn trash_words(mut v: ui.View<life.Msg>, item: life.Item, width: f32) {
+    glyph(mut v, "icon", icon_of(item.area), 18.0, ink_of(item.area))
+    paragraph(mut v, "title", item.title, 15.0, life.FACE_TEXT, LIGHT, width)
+}
+
+priv fn trash_ends(mut v: ui.View<life.Msg>, item: life.Item, h: f32) {
+    action(mut v, "back", life.ICON_UNDO, "Put back", "Put back: ${item.title}", Look { w: 100.0, h, bg: .Some(INSET), fg: PEACH, icon: PEACH }, life.Msg.Reopen(item.id.clone()))
+    action(mut v, "purge", "", "Delete for good", "Delete for good: ${item.title}", Look { w: 122.0, h, bg: .None, line: .None, fg: GREY }, life.Msg.AskPurge(item.id.clone()))
+}
+
+/// The widest a journal entry gets, so its lines stay easy to read.
+priv const READING: f32 = 680.0
+
+/// Journal reads from top to bottom, in one column.
+priv fn columns_of(a: life.Area, columns: u64) -> u64 { if a is .Journal { 1 } else { columns } }
+
+priv fn columns_in(room: f32) -> u64 { if room >= 900.0 { 3 } else if room >= 600.0 { 2 } else { 1 } }
+
+priv fn cards(s: life.App, mut v: ui.View<life.Msg>, room: f32, tap: f32, over: Option<life.Target>) {
+    if s.shown is .Done { done(s, mut v, room, tap); return }
+    if s.shown is .Trash { trash(s, mut v, room, tap); return }
+    if s.shown is .Review { review(s, mut v, room, tap); return }
+    if s.shown is .Settings { settings(s, mut v, room, tap); return }
+    if s.open_count() == 0 && s.shown is .Cards {
+        match s.store.status {
+            .Loading => note(mut v, "state", "Loading your items", "This takes a moment.", room)
+            .Offline => note(mut v, "state", "Can't reach the server", "New items stay here and are saved when the connection is back.", room)
+            _ => if s.has_family() && s.list is .Family { note(mut v, "state", "Nothing shared yet", "Add a new item here, or open one of yours and choose Family. Only what you share shows up.", room) } else { note(mut v, "state", "Your inbox is empty", "Type anything on your mind in the field above and press Enter.", room) }
+        }
+        return
+    }
+    let columns = columns_in(room)
+    let width = (room - 16.0 * (columns - 1).to_f32()) / columns.to_f32()
+    let shown: u64 = 0
+    for item in s.store.items { if s.passes(item) { shown += 1 } }
+    if shown == 0 && s.shown is .Cards {
+        let deleted: u64 = 0
+        for item in s.store.trash { if s.passes(item) { deleted += 1 } }
+        if deleted == 0 {
+            note(mut v, "state", "Nothing matches", "Change the filter to see your items.", room)
+        } else {
+            note(mut v, "state", "Nothing in your list matches", if deleted == 1 { "One deleted item does, and you can put it back." } else { "$deleted deleted items do, and you can put them back." }, room)
+            action(mut v, "trash", life.ICON_DELETE, "Look in Trash", "Look in Trash", Look { w: 136.0, h: std.num.max(34.0, tap), fg: PEACH, icon: PEACH }, life.Msg.Show(.Trash))
+        }
+        return
+    }
+    for a in life.areas() {
+        if !(s.shown is .Cards || (s.shown is .Only(x) && x == a)) { continue }
+        let across = columns_of(a, columns)
+        section(s, mut v, a, across, if across == columns { width } else { std.num.min(room, READING) }, tap, over)
+    }
+}
+
+/// The room a dialog has, whether it is a sheet at the bottom of a phone, and whether it has buttons under its body.
+@derive(Copy)
+priv struct Frame { w: f32, width: f32, height: f32, bottom: f32, sheet: bool, still: bool, ends: bool = true }
+
+priv fn frame(s: life.App, widest: f32, width: f32, height: f32) -> Frame {
+    let sheet = width < 600.0
+    Frame { w: if sheet { width } else { std.num.min(widest, width - 32.0) }, width, height, bottom: s.bottom, sheet, still: s.still }
+}
+
+/// The room for the content of a dialog.
+priv fn Frame.room(f: Frame) -> f32 { f.w - 42.0 }
+
+/// How something that opens over the page comes in and goes: it fades, and moves up by `rise` points.
+/// Nothing moves after a key press, because the keyboard should never wait.
+priv fn arriving(still: bool, rise: f32, spring: ui.motion.Spring, look: ui.Style) -> ui.Style {
+    if still { return look }
+    ui.Style { fade_enter: true, fade_exit: true, enter_dy: rise, transition: .Curve(spring), ..look }
+}
+
+/// A dialog in the middle of the window, or a sheet at the bottom of a phone. `body` scrolls when it is taller than
+/// the window. `head` and `ends` stay in sight.
+priv fn dialog(mut v: ui.View<life.Msg>, key: str, f: Frame, move close: life.Msg, head: |mut ui.View<life.Msg>| -> (), body: |mut ui.View<life.Msg>| -> (), ends: |mut ui.View<life.Msg>| -> ()) {
+    let shade = v.style(arriving(f.still, 0.0, ui.motion.SWIFT.enter, ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 0.6)) }))
+    v.rect("$key-shade", ui.Box { style: shade, w: .Fill, h: .Fill })
+    v.decorative()
+    let place = v.style(if f.sheet { arriving(f.still, f.height * 0.5, ui.motion.GLIDE.enter, ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.clear()) }) } else { arriving(f.still, 8.0, ui.motion.SWIFT.enter, ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.clear()) }) })
+    v.stack(key, ui.Box { style: place, w: .Fill, h: .Fill }) { mut v =>
+        let clear = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+        v.rect("backdrop", ui.Box { style: clear, w: .Fill, h: .Fill })
+        v.on_click(move close)
+        v.decorative()
+        v.col("center", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: if f.sheet { .End } else { .Center } }) { mut v =>
+            let look = ui.Style { overlay: true, blocks_input: true, bg: .Some(rgb(PANEL)), border_w: 1.0, border: .Some(rgb(EDGE)), radius: 10.0, pad: ui.Insets.xy(16.0, 20.0) }
+            if f.sheet { look = ui.Style { radii: .Some(ui.CornerRadii.new(14.0, 14.0, 0.0, 0.0)), pad: ui.Insets { left: 16.0, top: 12.0, right: 16.0, bottom: if f.ends { 16.0 + f.bottom } else { 0.0 } }, ..look } }
+            let panel = v.style(look)
+            v.col("panel", ui.Box { style: panel, w: .Fixed(f.w), h: .Hug, gap: 12.0 }) { mut v =>
+                v.describe_dialog()
+                let inset = v.style(ui.Style { pad: ui.Insets.xy(4.0, 0.0) })
+                v.col("head", ui.Box { style: inset }) { mut v => head(mut v) }
+                let inside = v.style(ui.Style { pad: ui.Insets { left: 4.0, top: 4.0, right: 4.0, bottom: if f.ends { 4.0 } else { 20.0 + f.bottom } } })
+                v.scroll("body", ui.Box { style: inside, h: .Hug, max_h: std.num.max(80.0, f.height - if !f.ends { 80.0 } else if f.sheet { 156.0 + f.bottom } else { 188.0 }), gap: 16.0 }) { mut v => body(mut v) }
+                if f.ends { v.col("ends", ui.Box { style: inset }) { mut v => ends(mut v) } }
+            }
+        }
+    }
+}
+
+priv fn help(s: life.App, mut v: ui.View<life.Msg>, width: f32, height: f32) {
+    if !s.help { return }
+    let f = frame(s, 440.0, width, height)
+    dialog(mut v, "help", f, life.Msg.Help(false), |mut v| {
+        v.key(.Escape, ui.Mods {}, life.Msg.Help(false))
+        say(mut v, "title", "How it works", 20.0, life.FACE_TITLE, WHITE)
+    }, |mut v| {
+        note(mut v, "one", "Dump first", "Type what is on your mind, pick an area, and press Enter.", f.room())
+        note(mut v, "sort", "Empty your head", "Write everything down at once and have it sorted into items, with a level and a priority that fit your goals. You check them before they are added.", f.room())
+        note(mut v, "two", "Clear as you go", "Mark an item done and it leaves the list. Open Cleared today to see done items and bring one back.", f.room())
+        note(mut v, "trash", "Deleted is not gone", "A deleted item stays in Trash for 30 days, where you can put it back.", f.room())
+        note(mut v, "edit", "Change and move", "Click a card to edit it or add notes. Drag it to reorder, or drop it on another area. On a phone, hold the card first.", f.room())
+        if width >= WIDE { note(mut v, "many", "Several at once", "Drag from an empty part of the page to select cards, or Command-click them. Then drag, right-click or delete them together.", f.room()) }
+        if s.has_family() { note(mut v, "family", "Yours stays yours", "Everything you dump is private. An item is shared only when you choose Family on it, and you can make it private again.", f.room()) }
+        note(mut v, "three", "The same list everywhere", "The Mac app and the web app share one list. Items added offline are saved when you are back online.", f.room())
+    }, |mut v| {
+        action(mut v, "close", "", "Close", "Close", Look { w: if f.sheet { f.room() } else { 88.0 }, h: 44.0 }, life.Msg.Help(false))
+    })
+}
+
+/// Who is signed in, and the way out, under the account button.
+priv fn account(s: life.App, mut v: ui.View<life.Msg>, width: f32, side: f32, tap: f32, top: f32) {
+    if !(s.menu is .Some(m) && m == life.Menu.Account) { return }
+    let at = v.style(arriving(s.still, -4.0, ui.motion.SWIFT.exit, ui.Style { overlay: true, blocks_input: false, pad: ui.Insets { left: 16.0, top: top + 64.0, right: side, bottom: 0.0 } }))
+    v.col("account", ui.Box { style: at, w: .Fill, h: .Fill, align: .End }) { mut v =>
+        let box = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(rgb(PANEL)), border_w: 1.0, border: .Some(rgb(EDGE)), radius: 8.0, pad: ui.Insets.all(6.0), shadow_blur: 18.0, shadow_dy: 6.0, shadow_alpha: 0.4 })
+        let w = std.num.min(280.0, width - 32.0)
+        v.col("panel", ui.Box { style: box, w: .Fixed(w), h: .Hug, gap: 4.0 }) { mut v =>
+            v.key(.Escape, ui.Mods {}, life.Msg.CloseMenu)
+            if !s.store.account.is_empty() {
+                let pad = v.style(ui.Style { pad: ui.Insets.xy(10.0, 8.0) })
+                v.col("who", ui.Box { style: pad, gap: 2.0 }) { mut v =>
+                    say(mut v, "label", "Signed in as", 12.0, life.FACE_TEXT, GREY)
+                    paragraph(mut v, "name", s.store.account, 13.0, life.FACE_STRONG, WHITE, w - 34.0)
+                }
+                rule(mut v, "rule")
+            }
+            if width < WIDE { action(mut v, "trash", life.ICON_DELETE, "Trash (${s.store.trash.len()})", "Trash: ${s.store.trash.len()}", Look { w: w - 14.0, h: tap, bg: .None, line: .None, fg: LIGHT, icon: LIGHT, line_up: true }, life.Msg.Show(.Trash)) }
+            if width < WIDE { action(mut v, "help", life.ICON_HELP, "How it works", "How it works", Look { w: w - 14.0, h: tap, bg: .None, line: .None, fg: LIGHT, icon: LIGHT, line_up: true }, life.Msg.Help(true)) }
+            action(mut v, "settings", life.ICON_FLAG, "Goals and settings", "Goals and settings", Look { w: w - 14.0, h: std.num.max(36.0, tap), bg: .None, line: .None, fg: LIGHT, icon: LIGHT, line_up: true }, life.Msg.Settings)
+            action(mut v, "out", life.ICON_LOGOUT, "Log out", "Log out", Look { w: w - 14.0, h: std.num.max(36.0, tap), bg: .None, line: .None, fg: LIGHT, icon: LIGHT, line_up: true }, life.Msg.LogOut)
+        }
+    }
+}
+
+priv const LINE_HIGH: f32 = 30.0
+priv const HEAD_HIGH: f32 = 24.0
+priv const RULE_HIGH: f32 = 9.0
+
+/// The hotkey an app with `native_menu` posts when its menu closed without a choice. A choice posts its own number.
+pub const MENU_CLOSED: u32 = 0xffff
+
+/// The context menu. An app with `native_menu` shows its own, and answers with a hotkey.
+priv fn context_menu(s: life.App, mut v: ui.View<life.Msg>, width: f32, height: f32, top: f32) {
+    let .Some(c) = s.context else { return }
+    let choices = s.choices(c.spot)
+    if s.native_menu {
+        for n in 0..choices.len() { v.key(.Hotkey { id: n.to_u32() }, ui.Mods {}, life.Msg.Choose(n)) }
+        v.key(.Hotkey { id: MENU_CLOSED }, ui.Mods {}, life.Msg.CloseMenu)
+        return
+    }
+    let w: f32 = 208.0
+    let high: f32 = 10.0
+    for choice in choices {
+        high += LINE_HIGH
+        if choice.apart { high += RULE_HIGH + if choice.group.is_empty() { 0.0 } else { HEAD_HIGH } }
+    }
+    let left = std.num.max(8.0, std.num.min(c.x, width - w - 8.0))
+    let above = std.num.max(top + 8.0, std.num.min(c.y, height - high - 8.0))
+    let cover = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.clear()) })
+    v.stack("context", ui.Box { style: cover, w: .Fill, h: .Fill }) { mut v =>
+        let clear = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+        v.rect("backdrop", ui.Box { style: clear, w: .Fill, h: .Fill })
+        v.on_click(life.Msg.CloseMenu)
+        v.decorative()
+        let at = v.style(ui.Style { pad: ui.Insets { left, top: above, right: 0.0, bottom: 0.0 } })
+        v.col("place", ui.Box { style: at, w: .Fill, h: .Fill }) { mut v =>
+            let box = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(rgb(PANEL)), border_w: 1.0, border: .Some(rgb(EDGE)), radius: 8.0, pad: ui.Insets.all(5.0), shadow_blur: 18.0, shadow_dy: 6.0, shadow_alpha: 0.4 })
+            v.scroll("panel", ui.Box { style: box, w: .Fixed(w), h: .Fixed(std.num.min(high, height - top - 16.0)) }) { mut v =>
+                v.key(.Escape, ui.Mods {}, life.Msg.CloseMenu)
+                for n in 0..choices.len() {
+                    v.col_ix(n, ui.Box {}) { mut v => context_line(mut v, choices[n], n, choices.len(), w - 12.0) }
+                }
+            }
+        }
+    }
+    v.on_input(|move ev| match ev.kind { .Down { button, .. } => if button is .Right { .Send(life.Msg.CloseMenu) } else { .Pass }, _ => .Pass })
+}
+
+priv fn context_line(mut v: ui.View<life.Msg>, choice: life.Choice, n: u64, count: u64, w: f32) {
+    if choice.apart {
+        v.spacer("above", .Fill, .Fixed(4.0))
+        rule(mut v, "rule")
+        v.spacer("below", .Fill, .Fixed(4.0))
+        if !choice.group.is_empty() {
+            let pad = v.style(ui.Style { pad: ui.Insets { left: 8.0, top: 4.0, right: 8.0, bottom: 0.0 } })
+            v.row("head", ui.Box { style: pad, h: .Fixed(HEAD_HIGH) }) { mut v => say(mut v, "text", choice.group, 12.0, life.FACE_TEXT, GREY) }
+        }
+    }
+    v.stack("line", ui.Box { w: .Fixed(w), h: .Fixed(LINE_HIGH) }) { mut v =>
+        let id = v.scope_id().child("item")
+        let danger = choice.msg is .Remove(_) || choice.msg is .AskPurge(_)
+        let st = v.style(ui.Style { font: ui.Font.sized(13.0, life.FACE_STRONG), pad: ui.Insets.xy(8.0, 6.0), radius: 5.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(rgb(LINE)), color: .Some(rgb(if danger { ROSE } else { WHITE })), focus_for: id })
+        v.button_box("item", choice.name, .Fill, .Fill, st, life.Msg.Choose(n))
+        if !choice.group.is_empty() { v.describe(if choice.on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "") }
+        v.on_key(.Down, ui.Mods {}, life.Msg.Highlight((n + 1) % count))
+        v.on_key(.Up, ui.Mods {}, life.Msg.Highlight((n + count - 1) % count))
+        if choice.on {
+            let pad = v.style(ui.Style { pad: ui.Insets.xy(8.0, 0.0) })
+            v.row("mark", ui.Box { style: pad, h: .Fill, align: .Center, justify: .End }) { mut v =>
+                v.decorative()
+                glyph(mut v, "icon", life.ICON_CHECK_CIRCLE, 14.0, AMBER)
+            }
+        }
+    }
+}
+
+priv fn changes(n: u64) -> str {
+    if n == 1 { "1 change" } else { "$n changes" }
+}
+
+/// All there is to see without a session. The list behind it is not drawn.
+priv fn login(s: life.App, mut v: ui.View<life.Msg>, width: f32) {
+    let w = std.num.min(360.0, width - 48.0)
+    v.col("login", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        v.col("panel", ui.Box { w: .Fixed(w), h: .Hug, gap: 20.0 }) { mut v =>
+            let tile = v.style(ui.Style { bg: .Some(rgb(CARD)), border_w: 1.0, border: .Some(rgb(LINE)), radius: 10.0 })
+            v.row("tile", ui.Box { style: tile, w: .Fixed(48.0), h: .Fixed(48.0), align: .Center, justify: .Center }) { mut v => glyph(mut v, "icon", life.ICON_INBOX, 24.0, PEACH) }
+            v.col("words", ui.Box { gap: 6.0 }) { mut v =>
+                say(mut v, "name", "Life Dashboard", 30.0, life.FACE_TITLE, WHITE)
+                paragraph(mut v, "text", "Sign in to see your list.", 15.0, life.FACE_TEXT, GREY, w)
+            }
+            let unsent = s.store.waiting() + s.store.stuck.len()
+            if unsent > 0 {
+                paragraph(mut v, "waiting", "${changes(unsent)} made here are safe on this device. They are sent once you sign in.", 14.0, life.FACE_TEXT, PEACH, w)
+            }
+            if !s.store.notice.is_empty() { paragraph(mut v, "notice", s.store.notice, 14.0, life.FACE_TEXT, ROSE, w) }
+            action(mut v, "in", life.ICON_LOGIN, "Sign in with Google", "Sign in with Google", Look { w, h: 44.0, bg: .Some(AMBER), line: .Some(AMBER), fg: DARK, icon: DARK }, life.Msg.SignIn)
+        }
+    }
+}
+
+/// Asks before a log out that would throw unsent changes away.
+priv fn leave(s: life.App, mut v: ui.View<life.Msg>, width: f32, height: f32) {
+    if !s.leaving { return }
+    let f = frame(s, 420.0, width, height)
+    dialog(mut v, "leave", f, life.Msg.Stay, |mut v| {
+        v.key(.Escape, ui.Mods {}, life.Msg.Stay)
+        paragraph(mut v, "title", "Log out and lose ${changes(s.at_risk())}?", 16.0, life.FACE_STRONG, WHITE, f.room())
+    }, |mut v| {
+        paragraph(mut v, "why", "Some of your words are only on this device, and logging out deletes them. Stay to save them first.", 14.0, life.FACE_TEXT, GREY, f.room())
+    }, |mut v| {
+        v.row("row", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            v.spacer("push", .Fill, .Fixed(1.0))
+            action(mut v, "go", "", "Log out anyway", "Log out anyway", Look { w: 128.0, h: 44.0, bg: .None, line: .None, fg: ROSE }, life.Msg.LeaveNow)
+            action(mut v, "stay", "", "Stay", "Stay", Look { w: 80.0, h: 44.0, bg: .Some(AMBER), line: .Some(AMBER), fg: DARK }, life.Msg.Stay)
+        }
+    })
+}
+
+/// Asks before items of the trash are deleted for good, because nothing brings them back.
+priv fn purge(s: life.App, mut v: ui.View<life.Msg>, width: f32, height: f32) {
+    let n = s.purging.len()
+    if n == 0 { return }
+    let f = frame(s, 420.0, width, height)
+    dialog(mut v, "purge", f, life.Msg.KeepTrash, |mut v| {
+        v.key(.Escape, ui.Mods {}, life.Msg.KeepTrash)
+        paragraph(mut v, "title", if n == 1 { "Delete this item for good?" } else { "Delete $n items for good?" }, 16.0, life.FACE_STRONG, WHITE, f.room())
+    }, |mut v| {
+        if n == 1 { for item in s.store.trash { if item.id == s.purging[0] { paragraph(mut v, "item", item.title, 14.0, life.FACE_TEXT, LIGHT, f.room()) } } }
+        paragraph(mut v, "why", "This can't be undone.", 14.0, life.FACE_TEXT, GREY, f.room())
+    }, |mut v| {
+        v.row("row", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            v.spacer("push", .Fill, .Fixed(1.0))
+            action(mut v, "go", "", "Delete for good", "Delete for good", Look { w: 128.0, h: 44.0, bg: .None, line: .None, fg: ROSE }, life.Msg.PurgeNow)
+            action(mut v, "keep", "", "Keep", "Keep", Look { w: 80.0, h: 44.0, bg: .Some(AMBER), line: .Some(AMBER), fg: DARK }, life.Msg.KeepTrash)
+        }
+    })
+}
+
+/// Words the server refused, with what can be done about them.
+priv fn stuck(s: life.App, mut v: ui.View<life.Msg>, room: f32, tap: f32) {
+    if s.store.stuck.is_empty() { return }
+    let box = v.style(ui.Style { bg: .Some(rgb(0x2a1a1au32)), border_w: 1.0, border: .Some(rgb(ROSE)), radius: 5.0, pad: ui.Insets.all(16.0) })
+    v.col("stuck", ui.Box { style: box, gap: 12.0 }) { mut v =>
+        paragraph(mut v, "title", "The server would not take these. They are only on this device.", 14.0, life.FACE_STRONG, WHITE, room - 34.0)
+        for n in 0..s.store.stuck.len() { v.row_ix(n, ui.Box {}) { mut v => paragraph(mut v, "item", s.store.stuck[n].title, 14.0, life.FACE_TEXT, LIGHT, room - 34.0) } }
+        v.row("ends", ui.Box { gap: 8.0 }) { mut v =>
+            action(mut v, "again", "", "Try again", "Try again", Look { w: 92.0, h: std.num.max(34.0, tap) }, life.Msg.Resend)
+            action(mut v, "drop", "", "Delete them", "Delete them", Look { w: 108.0, h: std.num.max(34.0, tap), bg: .None, line: .None, fg: ROSE }, life.Msg.DropStuck)
+        }
+    }
+}
+
+pub fn draw(s: life.App, mut v: ui.View<life.Msg>) { draw_inset(s, mut v, 0.0) }
+
+/// A row of choices in the dialog, broken into as many lines as `room` needs.
+priv fn picks(mut v: ui.View<life.Msg>, key: str, names: Vec<str>, icons: Vec<str>, inks: Vec<u32>, picked: u64, room: f32, tap: f32, pick: |u64| -> life.Msg) {
+    v.col(key, ui.Box { gap: 8.0 }) { mut v =>
+        let at: u64 = 0
+        let line: u64 = 0
+        while at < names.len() {
+            v.row_ix(line, ui.Box { gap: 8.0 }) { mut v =>
+                let left = room
+                while at < names.len() {
+                    let w = life.measure(names[at], life.FACE_STRONG, 13.0) + if icons.is_empty() { 28.0 } else { 47.0 }
+                    if w > left && left < room { break }
+                    let on = at == picked
+                    let icon = if icons.is_empty() { "" } else { icons[at].clone() }
+                    let ink = if on { DARK } else if inks.is_empty() { LIGHT } else { inks[at] }
+                    action(mut v, names[at], icon, names[at], names[at], Look { w, h: tap, bg: .Some(if on { AMBER } else { CARD }), line: .Some(if on { AMBER } else { EDGE }), fg: if on { DARK } else { LIGHT }, icon: ink, round: tap / 2.0, picked: .Some(on) }, pick(at))
+                    left -= w + 8.0
+                    at += 1
+                }
+            }
+            line += 1
+        }
+    }
+}
+
+/// The id of the dialog's title field.
+priv fn title_field() -> ui.Id {
+    ui.key("window").child("editor").child("center").child("panel").child("body").child("title").child("text")
+}
+
+/// The slot where an app with `native_notes` puts its text view.
+pub const NOTES_SLOT: u32 = 1
+
+/// What notes with no words say, a paragraph each. An app with `native_notes` shows it in its text view.
+pub fn notes_hint(e: life.Editor) -> Vec<str> {
+    if e.purpose is .Dump { return ["Write or dictate everything on your mind, in any order."] }
+    if e.area is .Journal { return ["Write to yourself, plainly, as Marcus Aurelius did.", "What happened today? What of it was in your power? What will you do tomorrow?"] }
+    ["Notes"]
+}
+
+/// The notes of the open item. In Journal they are the entry, so they get more room and a way to begin.
+priv fn notes(s: life.App, e: life.Editor, mut v: ui.View<life.Msg>, room: f32) {
+    let entry = e.area is .Journal
+    let sorts = e.purpose is .Dump
+    v.stack("notes", ui.Box { h: .Fixed(if entry || sorts { 216.0 } else { 104.0 }) }) { mut v =>
+        let blank = hinted(s, v, "text", e.notes)
+        let st = v.style(ui.Style { font: ui.Font.sized(16.0, life.FACE_TEXT), color: .Some(typed(blank)), caret_ink: .Some(caret(s)), bg: .Some(rgb(INSET)), border_w: 1.0, border: .Some(rgb(EDGE)), pressed_border: .Some(rgb(AMBER)), radius: 7.0, pad: ui.Insets.xy(12.0, 10.0) })
+        if s.native_notes {
+            // The box takes the keyboard in Blood's Tab order. The app around this one hands it on to its text view.
+            let edge = if s.notes_held { AMBER } else { EDGE }
+            let box = v.style(ui.Style { font: ui.Font.sized(0.0, life.FACE_TEXT), bg: .Some(rgb(INSET)), border_w: 1.0, border: .Some(rgb(edge)), radius: 7.0, pad: ui.Insets.zero() })
+            v.button_box("text", "Notes", .Fill, .Fill, box, life.Msg.Forget(0))
+            v.surface_styled("slot", NOTES_SLOT, .Fill, .Fill, st)
+        } else {
+            v.field("text", "Notes", e.notes.replace("\n", BREAK), ui.FieldSpec { w: .Fill, h: .Fill, style: st }, |move t| life.Msg.Notes(t.replace(BREAK, "\n")))
+            v.on_key(.Escape, ui.Mods {}, life.Msg.CloseEditor)
+        }
+        // A text view draws its own hint: it has the words before this screen does.
+        if blank && !s.native_notes {
+            let words = notes_hint(e)
+            let pad = v.style(hint_style(ui.Insets.xy(12.0, 10.0)))
+            v.col("hint", ui.Box { style: pad, h: .Fill, gap: 4.0 }) { mut v =>
+                v.decorative()
+                if sorts || entry {
+                    for i in 0..words.len() { paragraph(mut v, if i == 0 { "one" } else { "two" }, words[i], 16.0, life.FACE_TEXT, GREY, room - 26.0) }
+                } else {
+                    say(mut v, "one", words[0], 16.0, life.FACE_TEXT, GREY)
+                }
+            }
+        }
+    }
+}
+
+/// The id of the dialog's notes field, or of the box under the text view.
+pub fn notes_field() -> ui.Id {
+    ui.key("window").child("editor").child("center").child("panel").child("body").child("notes").child("text")
+}
+
+/// The title field of the dialog. In the browser it grows with a long title. A field of the Mac scrolls sideways.
+priv fn title(s: life.App, e: life.Editor, mut v: ui.View<life.Msg>, room: f32) {
+    let rows = if std.os.target() is .Wasm { std.num.min(5u64, life.lines(e.title, life.FACE_TEXT, 16.0, room - 28.0).len()) } else { 1u64 }
+    v.stack("title", ui.Box { h: .Fixed(20.0 + rows.to_f32() * 24.0) }) { mut v =>
+        let blank = hinted(s, v, "text", e.title)
+        let st = v.style(ui.Style { font: ui.Font.sized(16.0, life.FACE_TEXT), color: .Some(typed(blank)), caret_ink: .Some(caret(s)), bg: .Some(rgb(INSET)), border_w: 1.0, border: .Some(rgb(EDGE)), pressed_border: .Some(rgb(AMBER)), radius: 7.0, pad: ui.Insets.xy(12.0, 11.0) })
+        v.field("text", "Title", e.title, ui.FieldSpec { w: .Fill, h: .Fill, style: st }, |move t| life.Msg.Title(t.replace(BREAK, " ")))
+        v.on_key(.Enter, ui.Mods {}, life.Msg.Save)
+        v.on_key(.Enter, ui.Mods { cmd: true }, life.Msg.Save)
+        v.on_key(.Escape, ui.Mods {}, life.Msg.CloseEditor)
+        if blank {
+            let pad = v.style(hint_style(ui.Insets.xy(12.0, 0.0)))
+            v.row("hint", ui.Box { style: pad, h: .Fill, align: .Center }) { mut v =>
+                v.decorative()
+                say(mut v, "text", if e.area is .Journal { "Title (optional)" } else { "What is on your mind?" }, 16.0, life.FACE_TEXT, GREY)
+            }
+        }
+    }
+}
+
+/// Cancel and Save under the dialog. A sheet has them at its top.
+priv fn editor_ends(mut v: ui.View<life.Msg>, word: str, cancel: Look, save: Look) {
+    v.col("foot", ui.Box { gap: 16.0 }) { mut v =>
+        rule(mut v, "rule")
+        v.row("row", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            v.spacer("push", .Fill, .Fixed(1.0))
+            action(mut v, "cancel", "", "Cancel", "Cancel", cancel, life.Msg.CloseEditor)
+            action(mut v, "save", "", word, word, Look { w: life.measure(word, life.FACE_STRONG, 13.0) + 44.0, ..save }, life.Msg.Save)
+        }
+    }
+}
+
+/// What the main button of the dialog does.
+priv fn save_word(s: life.App, e: life.Editor) -> str {
+    if e.purpose is .Dump { return if s.is_sorting() { "Sorting..." } else { "Sort it for me" } }
+    if e.id is .None && e.purpose is .Item { "Add item" } else { "Save" }
+}
+
+/// The name of the dialog. On a phone Cancel and Save sit beside it, where the keyboard does not cover them.
+priv fn editor_head(s: life.App, mut v: ui.View<life.Msg>, f: Frame, tap: f32, cancel: Look, save: Look) {
+    let .Some(e) = s.editor else { return }
+    let word = save_word(s, e)
+    let heading = if e.purpose is .Dump { "Empty your head" } else if e.purpose is .Found(_) { "Change item" } else if e.area is .Journal { if e.id is .None { "New entry" } else { "Edit entry" } } else if e.id is .None { "New item" } else { "Edit item" }
+    if f.sheet {
+        v.row("bar", ui.Box { align: .Center, h: .Fixed(tap) }) { mut v =>
+            action(mut v, "cancel", "", "Cancel", "Cancel", Look { w: 72.0, ..cancel }, life.Msg.CloseEditor)
+            v.spacer("left", .Fill, .Fixed(1.0))
+            say(mut v, "heading", heading, 18.0, life.FACE_TITLE, WHITE)
+            v.spacer("right", .Fill, .Fixed(1.0))
+            action(mut v, "save", "", if word == "Add item" { "Add" } else if word == "Sort it for me" { "Sort" } else { word.clone() }, word, Look { w: if word == "Sorting..." { 88.0 } else { save.w }, ..save }, life.Msg.Save)
+        }
+    } else {
+        say(mut v, "heading", heading, 20.0, life.FACE_TITLE, WHITE)
+    }
+}
+
+/// Who sees the item, which only the person who added it can change, and who a shared one is for.
+priv fn editor_sharing(s: life.App, e: life.Editor, mut v: ui.View<life.Msg>, room: f32, tap: f32) {
+    let adder = ""
+    if e.id is .Some(id) && s.store.find(id) is .Some(item) { adder = item.by.clone() }
+    v.col("who", ui.Box { gap: 8.0 }) { mut v =>
+        if adder.is_empty() {
+            say(mut v, "label", "Who can see it", 13.0, life.FACE_STRONG, GREY)
+            picks(mut v, "sees", ["Only you", "Family"], [], [], if e.shared { 1 } else { 0 }, room, tap, |i| life.Msg.EditShared(i == 1))
+        } else {
+            say(mut v, "label", "Shared by ${s.store.name_of(adder)}", 13.0, life.FACE_STRONG, SKY)
+        }
+    }
+    if !e.shared { return }
+    let people = s.people()
+    let names: Vec<str> = []
+    let picked: u64 = 0
+    for i in 0..people.len() {
+        names.push(s.for_name(people[i]))
+        if people[i] == e.whom { picked = i }
+    }
+    v.col("for", ui.Box { gap: 8.0 }) { mut v =>
+        say(mut v, "label", "Who is it for", 13.0, life.FACE_STRONG, GREY)
+        picks(mut v, "people", names, [], [], picked, room, tap, |i| life.Msg.EditWhom(people[i].clone()))
+    }
+}
+
+/// What can be set on an item.
+priv fn editor_body(s: life.App, mut v: ui.View<life.Msg>, room: f32, tap: f32) {
+    let .Some(e) = s.editor else { return }
+    if e.purpose is .Dump {
+        notes(s, e, mut v, room)
+        if !s.store.notice.is_empty() { paragraph(mut v, "notice", s.store.notice, 14.0, life.FACE_TEXT, ROSE, room) }
+        paragraph(mut v, "check", "You check everything before it is added.", 14.0, life.FACE_TEXT, GREY, room)
+        if s.goals.is_empty() && s.settings is .Some(_) {
+            paragraph(mut v, "goals", "Add your goals, so the priority fits what matters to you.", 14.0, life.FACE_TEXT, GREY, room)
+            action(mut v, "set", life.ICON_FLAG, "Add goals", "Add goals", Look { w: 108.0, h: tap, fg: PEACH, icon: PEACH }, life.Msg.Settings)
+        }
+        return
+    }
+    title(s, e, mut v, room)
+    notes(s, e, mut v, room)
+    if !s.store.notice.is_empty() { paragraph(mut v, "notice", s.store.notice, 14.0, life.FACE_TEXT, ROSE, room) }
+    let names: Vec<str> = []
+    let icons: Vec<str> = []
+    let inks: Vec<u32> = []
+    let area: u64 = 0
+    for i in 0..life.areas().len() {
+        let a = life.areas()[i]
+        names.push(a.name())
+        icons.push(icon_of(a))
+        inks.push(ink_of(a))
+        if a == e.area { area = i }
+    }
+    v.col("where", ui.Box { gap: 8.0 }) { mut v =>
+        say(mut v, "label", "Area", 13.0, life.FACE_STRONG, GREY)
+        picks(mut v, "areas", names, icons, inks, area, room, tap, |i| life.Msg.EditArea(life.areas()[i]))
+    }
+    let levels: Vec<str> = []
+    let level: u64 = 0
+    for i in 0..life.priorities().len() {
+        levels.push(if i == 0 { "No priority" } else { life.priorities()[i].name() })
+        if life.priorities()[i] == e.priority { level = i }
+    }
+    v.col("weight", ui.Box { gap: 8.0 }) { mut v =>
+        say(mut v, "label", "Priority", 13.0, life.FACE_STRONG, GREY)
+        picks(mut v, "levels", levels, [], [], level, room, tap, |i| life.Msg.EditPriority(life.priorities()[i]))
+    }
+    if !(e.area is .Journal) {
+        let efforts: Vec<str> = []
+        let effort: u64 = 0
+        for i in 0..life.levels().len() {
+            efforts.push(life.levels()[i].name())
+            if life.levels()[i] == e.level { effort = i }
+        }
+        v.col("effort", ui.Box { gap: 8.0 }) { mut v =>
+            say(mut v, "label", "Level", 13.0, life.FACE_STRONG, GREY)
+            picks(mut v, "efforts", efforts, [], [], effort, room, tap, |i| life.Msg.EditLevel(life.levels()[i]))
+        }
+    }
+    if s.has_family() { editor_sharing(s, e, mut v, room, tap) }
+    if e.id is .Some(_) {
+        v.row("tools", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            action(mut v, "up", life.ICON_ARROW_UPWARD, if room >= 300.0 { "Earlier" } else { "" }, "Move earlier in its area", Look { w: if room >= 300.0 { 94.0 } else { tap }, h: tap, fg: LIGHT, icon: LIGHT }, life.Msg.Shift(false))
+            action(mut v, "down", life.ICON_ARROW_DOWNWARD, if room >= 300.0 { "Later" } else { "" }, "Move later in its area", Look { w: if room >= 300.0 { 80.0 } else { tap }, h: tap, fg: LIGHT, icon: LIGHT }, life.Msg.Shift(true))
+            v.spacer("push", .Fill, .Fixed(1.0))
+            if e.id is .Some(id) && !s.own([id.clone()]).is_empty() { action(mut v, "delete", life.ICON_DELETE, "Delete", "Delete", Look { w: 88.0, h: tap, fg: ROSE, icon: ROSE }, life.Msg.Delete) }
+        }
+    }
+}
+
+/// The dialog that adds or edits one item.
+priv fn editor(s: life.App, mut v: ui.View<life.Msg>, width: f32, height: f32, wide: bool) {
+    let .Some(e) = s.editor else { return }
+    let word = save_word(s, e)
+    let f = frame(s, 580.0, width, height)
+    f.ends = !f.sheet
+    let tap: f32 = if wide { 34.0 } else { 44.0 }
+    let cancel = Look { w: 80.0, h: tap, bg: .None, line: .None, fg: LIGHT }
+    let save = Look { w: if f.sheet { 72.0 } else { 96.0 }, h: if f.sheet { 36.0 } else { tap }, bg: .Some(AMBER), line: .Some(AMBER), fg: DARK, round: if f.sheet { 18.0 } else { 7.0 } }
+    dialog(mut v, "editor", f, life.Msg.CloseEditor, |mut v| {
+        v.key(.Escape, ui.Mods {}, life.Msg.CloseEditor)
+        editor_head(s, mut v, f, tap, cancel, save)
+    }, |mut v| {
+        editor_body(s, mut v, f.room(), tap)
+    }, |mut v| {
+        editor_ends(mut v, word, cancel, save)
+    })
+}
+
+/// A bar at the bottom of the window with `text` at its start. `ends` draws its buttons.
+priv fn bottom_bar(s: life.App, mut v: ui.View<life.Msg>, key: str, width: f32, texts: Vec<str>, taken: f32, ends: |mut ui.View<life.Msg>| -> ()) {
+    let at = v.style(arriving(s.still, 16.0, ui.motion.SWIFT.enter, ui.Style { overlay: true, blocks_input: false, pad: ui.Insets { left: 16.0, top: 16.0, right: 16.0, bottom: 16.0 + s.bottom } }))
+    v.col(key, ui.Box { style: at, w: .Fill, h: .Fill, align: .Center, justify: .End }) { mut v =>
+        let box = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(rgb(0x2b2c2fu32)), border_w: 1.0, border: .Some(rgb(EDGE)), radius: 8.0, pad: ui.Insets { left: 16.0, top: 8.0, right: 8.0, bottom: 8.0 }, shadow_blur: 18.0, shadow_dy: 6.0, shadow_alpha: 0.4 })
+        let w = std.num.min(480.0, width - 32.0)
+        let fits = fitting(texts, life.FACE_TEXT, 14.0, w - taken)
+        v.row("bar", ui.Box { style: box, w: .Fixed(w), h: .Hug, align: .Center, gap: 12.0 }) { mut v =>
+            say(mut v, "text", if fits.is_empty() { one_line(texts[0], w - taken) } else { fits }, 14.0, life.FACE_TEXT, WHITE)
+            v.spacer("push", .Fill, .Fixed(1.0))
+            ends(mut v)
+        }
+    }
+}
+
+/// The offer to bring back the item that was just done or deleted, or else the words of a dialog that closed unsaved.
+priv fn undo_bar(s: life.App, mut v: ui.View<life.Msg>, width: f32, high: f32, tap: f32) {
+    let h = std.num.max(34.0, tap)
+    if s.band is .Some(_) { return }
+    if s.shown is .Review && !s.found.is_empty() {
+        let shared: u64 = 0
+        for f in s.found { if f.words.shared { shared += 1 } }
+        let label = "Add ${count_items(s.found.len())}"
+        let w = life.measure(label, life.FACE_STRONG, 13.0) + 32.0
+        let texts: Vec<str> = if !s.has_family() { ["Ready to add"] } else { ["$shared shared, ${s.found.len() - shared} only for you", "$shared shared"] }
+        bottom_bar(s, mut v, "review", width, texts, w + 48.0, |mut v| {
+            action(mut v, "add", "", label, label, Look { w, h, bg: .Some(AMBER), line: .Some(AMBER), fg: DARK }, life.Msg.AddFound)
+        })
+        return
+    }
+    let picked = s.picked()
+    if !picked.is_empty() {
+        let first = picked[0].clone()
+        let roomy = width >= 512.0
+        bottom_bar(s, mut v, "picked", width, ["${picked.len()} selected"], if roomy { 340.0 } else { 260.0 }, |mut v| {
+            action(mut v, "done", "", "Mark done", "Mark the selected items done", Look { w: 84.0, h, bg: .None, line: .None, fg: PEACH }, life.Msg.Done(first.clone()))
+            if roomy { action(mut v, "more", "", "More", "More for the selected items", Look { w: 56.0, h, bg: .None, line: .None, fg: LIGHT }, life.Msg.Point(life.Context { spot: .Card(first.clone()), x: width / 2.0 + 40.0, y: high - 80.0 })) }
+            action(mut v, "delete", "", "Delete", "Delete the selected items", Look { w: 64.0, h, bg: .None, line: .None, fg: ROSE }, life.Msg.Remove(first.clone()))
+            action(mut v, "clear", "", "Clear", "Clear the selection", Look { w: 56.0, h, bg: .None, line: .None, fg: GREY }, life.Msg.Unpick)
+        })
+        return
+    }
+    if s.undo is .Some(u) {
+        let way = u.step is .Trashed && !(s.shown is .Trash)
+        let text = if way && width < 512.0 { if u.ids.len() == 1 { "Moved to Trash" } else { "${u.ids.len()} in Trash" } } else { u.text.clone() }
+        bottom_bar(s, mut v, "undo", width, [move text], if way { 232.0 } else { 136.0 }, |mut v| {
+            if way { action(mut v, "trash", "", "See Trash", "See Trash", Look { w: 84.0, h, bg: .None, line: .None, fg: LIGHT }, life.Msg.Show(.Trash)) }
+            action(mut v, "undo", life.ICON_UNDO, "Undo", "Undo", Look { w: 76.0, h, bg: .None, line: .None, fg: PEACH, icon: PEACH }, life.Msg.Undo)
+        })
+        return
+    }
+    let n = s.closed.len()
+    if n == 0 { return }
+    let texts: Vec<str> = if n == 1 { ["Closed without saving", "Not saved"] } else { ["$n closed without saving", "$n not saved"] }
+    bottom_bar(s, mut v, "closed", width, texts, 212.0, |mut v| {
+        action(mut v, "discard", "", "Discard", "Discard what was not saved", Look { w: 72.0, h, bg: .None, line: .None, fg: GREY }, life.Msg.Discard)
+        action(mut v, "open", life.ICON_EDIT, "Open", "Open what was not saved", Look { w: 76.0, h, bg: .None, line: .None, fg: PEACH, icon: PEACH }, life.Msg.Resume)
+    })
+}
+
+/// The room on each side of the page.
+priv fn side_of(width: f32) -> f32 { if width >= 1100.0 { 64.0 } else if width >= WIDE { 32.0 } else { 16.0 } }
+
+/// The width from which the page has the layout of a desktop.
+priv const WIDE: f32 = 1000.0
+
+/// `draw` with `top` points left empty above it, for a window whose title bar lies over the content.
+pub fn draw_inset(s: life.App, mut v: ui.View<life.Msg>, top: f32) {
+    let width = v.width()
+    let height = v.height()
+    let wide = width >= WIDE
+    let side = side_of(width)
+    let tap: f32 = if wide { 28.0 } else { 44.0 }
+    let room = width - side * 2.0
+    let alone = s.shown is .Review || s.shown is .Settings
+    let over = under_pointer(s, mut v, columns_in(room))
+    let page = v.style(ui.Style { bg: .Some(rgb(PAGE)) })
+    let ground = v.style(ui.Style { bg: .Some(rgb(PAGE)), snap_children: s.still })
+    let under = v.style(ui.Style { pad: ui.Insets { left: 0.0, top, right: 0.0, bottom: 0.0 } })
+    if s.store.status is .SignedOut {
+        v.stack("window", ui.Box { w: .Fill, h: .Fill, style: ground }) { mut v => login(s, mut v, width) }
+        return
+    }
+    v.stack("window", ui.Box { w: .Fill, h: .Fill, style: ground }) { mut v =>
+        if s.menu is .Some(_) {
+            let clear = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+            v.rect("away", ui.Box { style: clear, w: .Fill, h: .Fill })
+            v.on_click(life.Msg.CloseMenu)
+            v.decorative()
+        }
+        v.key(.Char { ch: 110 }, ui.Mods { cmd: true }, life.Msg.New(s.area))
+        v.key(.Char { ch: 102 }, ui.Mods { cmd: true }, life.Msg.Find)
+        if s.band is .Some(_) || !s.selected.is_empty() { v.key(.Escape, ui.Mods {}, life.Msg.Unpick) } else if !s.filter.is_empty() || !(s.shown is .Cards) { v.key(.Escape, ui.Mods {}, life.Msg.Back) }
+        v.col("frame", ui.Box { style: under, w: .Fill, h: .Fill }) { mut v =>
+            v.scroll("page", ui.Box { style: page, h: .Fill }) { mut v =>
+                header(s, mut v, wide, side, tap, room)
+                let pad = v.style(ui.Style { pad: ui.Insets { left: side, top: if wide { 32.0 } else { 16.0 }, right: side, bottom: 32.0 + s.bottom + if s.closed.is_empty() && s.selected.is_empty() && !(s.shown is .Trash) && !(s.shown is .Review) { 0.0 } else { 64.0 } } })
+                v.col("body", ui.Box { style: pad, min_h: height - top - 77.0, gap: if wide { 24.0 } else { 16.0 } }) { mut v =>
+                    if alone {} else if wide {
+                        v.row("stats", ui.Box { gap: 16.0 }) { mut v => stats_a(s, mut v, (room - 48.0) / 4.0); stats_b(s, mut v, (room - 48.0) / 4.0) }
+                    } else if !(s.shown is .Trash) {
+                        v.row("stats-a", ui.Box { gap: 12.0 }) { mut v => stats_a(s, mut v, (room - 12.0) / 2.0) }
+                        v.row("stats-b", ui.Box { gap: 12.0 }) { mut v => stats_b(s, mut v, (room - 12.0) / 2.0) }
+                    }
+                    // On a phone they would push the deleted items out of sight.
+                    if !alone && (wide || !(s.shown is .Trash)) { dump(s, mut v, wide, tap, width) }
+                    if !s.store.notice.is_empty() && s.editor is .None { paragraph(mut v, "notice", s.store.notice, 14.0, life.FACE_TEXT, ROSE, room) }
+                    stuck(s, mut v, room, tap)
+                    if s.has_family() && !alone && !(s.shown is .Trash) { whose(s, mut v, room, tap) }
+                    if !alone { v.col("find", ui.Box { gap: 12.0 }) { mut v => bar(s, mut v, wide, room) } }
+                    cards(s, mut v, room, tap, over)
+                }
+                v.on_input(|move ev| swept(s, move ev))
+            }
+        }
+        if s.drag is .Some(_) { dock(s, mut v, width); ghost(s, mut v, width) } else { undo_bar(s, mut v, width, height, tap) }
+        band(s, mut v)
+        account(s, mut v, width, side, tap, top)
+        context_menu(s, mut v, width, height, top)
+        help(s, mut v, width, height)
+        editor(s, mut v, width, height, wide)
+        leave(s, mut v, width, height)
+        purge(s, mut v, width, height)
+    }
+    v.on_input(|move ev| pointed(s, ev, .Page))
+}
+
+/// The least room between the control that has the keyboard and the edge of the page.
+priv const SIGHT: f32 = 24.0
+
+/// Whether `id` is a field, for an app that shows the system's Cut, Copy and Paste over it.
+pub fn is_field(id: ui.Id) -> bool {
+    for n in 0..life.MAX_GOALS { if id == goal_field(n) { return true } }
+    id == key_field() || id == token_field() || id == dump_field() || id == find_field(true) || id == find_field(false) || id == title_field()
+}
+
+/// How far the page must scroll down to show the control that has the keyboard. 0 when all of it is in sight, or when
+/// the pointer put the keyboard there.
+pub fn out_of_sight(w: ui.Scene<life.Msg>, top: f32, height: f32) -> f32 {
+    if w.eph.pointer_focus || w.eph.focus == body_id() { return 0.0 }
+    let .Some(at) = w.rect_of(w.eph.focus) else { return 0.0 }
+    let above = at.y - top - SIGHT
+    let below = at.y + at.h + SIGHT - height
+    if above < 0.0 { above } else if below > 0.0 { std.num.min(below, above) } else { 0.0 }
+}
+
+/// How long an offer to undo stays, for one item and for several.
+priv const UNDO_SECONDS: i64 = 8
+priv const UNDO_MANY_SECONDS: i64 = 30
+
+pub fn on(mut s: life.App, move msg: life.Msg, mut cmds: ui.Cmds<life.Msg>) {
+    let before = turn_of(s)
+    if msg is .Walk(id, way) {
+        if card_button(s, id, .Some(way)) is .Some(to) { cmds.focus(to) }
+        return
+    }
+    let wide = s.width >= WIDE
+    // The last card of an area leaves the keyboard to the card next to it on screen.
+    let leaving: Option<str> = match msg {
+        .Done(id) => if s.is_selected(id) { .None } else { .Some(id.clone()) }
+        .Remove(id) => if s.is_selected(id) { .None } else { .Some(id.clone()) }
+        .Delete => if s.editor is .Some(e) && e.id is .Some(id) { .Some(id.clone()) } else { .None }
+        _ => .None
+    }
+    let beside: Option<ui.Id> = if leaving is .Some(id) { match card_button(s, id, .Some(.Right)) { .Some(to) => .Some(to), .None => card_button(s, id, .Some(.Left)) } } else { .None }
+    if s.apply(move msg) is .Some(focus) {
+        let to: Option<ui.Id> = match focus {
+            .Dump => .Some(dump_field())
+            .Home => if beside is .Some(card) { .Some(card) } else if wide { .Some(dump_field()) } else { .None }
+            .Page => .Some(body_id())
+            .Find => .Some(find_field(wide))
+            .Title => .Some(title_field())
+            .Notes => if s.native_notes { s.notes_focus = true; .None } else { .Some(notes_field()) }
+            .Card(id) => card_button(s, id, .None)
+            .Goal(n) => .Some(goal_field(n))
+            .Choice(n) => if s.native_menu { .None } else { .Some(ui.key("window").child("context").child("place").child("panel").index(n).child("line").child("item")) }
+        }
+        if to is .Some(id) { cmds.focus(id) }
+    }
+    let turn = turn_of(s)
+    if turn != 0 && turn != before { cmds.after(std.time.seconds(if s.undo is .Some(u) && u.ids.len() > 1 { UNDO_MANY_SECONDS } else { UNDO_SECONDS }), life.Msg.Forget(turn)) }
+}
+
+priv fn turn_of(s: life.App) -> u64 { match s.undo { .Some(u) => u.turn, .None => 0 } }

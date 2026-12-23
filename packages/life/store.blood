@@ -1,0 +1,712 @@
+namespace life
+
+@derive(Copy, Eq)
+pub enum Area { Do, Buy, Routine, Dont, Idea, Journal }
+
+@derive(Copy, Eq)
+pub enum Priority { Open, Low, Medium, High }
+
+/// How much effort an item takes.
+@derive(Copy, Eq)
+pub enum Level { Unset, Easy, Normal, Hard }
+
+@derive(Eq)
+pub struct Item {
+    pub id: str
+    pub title: str
+    /// More about the item, or the entry itself in Journal. Lines end with a newline.
+    pub notes: str = ""
+    pub area: Area
+    pub priority: Priority
+    pub level: Level = .Unset
+    /// Items are listed from the lowest to the highest. 0 means the place is not known before the first load.
+    pub position: f64
+    /// Whether the family sees it too. Everything else is for its owner only.
+    pub shared: bool = false
+    /// The email of the person who added it, or empty for the one who is signed in.
+    pub by: str = ""
+    /// The email of the person a shared item is for, or empty when it is for everyone in the family.
+    pub whom: str = ""
+}
+
+/// Someone else in the family.
+@derive(Eq, std.Json)
+pub struct Member { pub email: str, pub name: str }
+
+@derive(Copy, Eq)
+pub enum State { Open, Done, Deleted }
+
+/// A change to one item. A field that is `.None` stays as it is.
+pub struct Change {
+    pub id: str
+    pub title: Option<str> = .None
+    /// The title this change was written over. The server refuses the change when it holds another one.
+    pub was_title: Option<str> = .None
+    pub notes: Option<str> = .None
+    pub was_notes: Option<str> = .None
+    pub area: Option<Area> = .None
+    pub priority: Option<Priority> = .None
+    pub level: Option<Level> = .None
+    pub position: Option<f64> = .None
+    pub state: Option<State> = .None
+    pub shared: Option<bool> = .None
+    pub whom: Option<str> = .None
+}
+
+/// A change the server has not confirmed yet, or a request for the whole list.
+pub enum Op {
+    Load
+    Add(Item)
+    Set(Change)
+    /// Deletes an item of the trash for good.
+    Purge(str)
+}
+
+@derive(Copy, Eq)
+pub enum Status { Loading, Synced, Saving, Offline, SignedOut }
+
+@derive(Eq)
+pub struct Request {
+    pub method: str
+    pub path: str
+    pub body: str
+}
+
+/// The items on screen and the queue of changes to send. One request is in flight at a time, in order.
+pub struct Store {
+    pub items: Vec<Item> = []
+    /// The latest done items, newest first. The first `cleared` of them were done today.
+    pub done: Vec<Item> = []
+    pub cleared: u64 = 0
+    /// Deleted items, newest first. The server keeps each for 30 days.
+    pub trash: Vec<Item> = []
+    pub status: Status = .Loading
+    pub notice: str = ""
+    /// Who the list belongs to, as the server last said. Empty before the first load.
+    pub account: str = ""
+    /// The rest of the family. Empty when there is nobody to share with.
+    pub others: Vec<Member> = []
+    /// Words the server would not take. They stay on this machine until the person decides.
+    pub stuck: Vec<Item> = []
+    /// Goes up with every change to the lists, so the app around this one knows when to save them.
+    pub edition: u64 = 0
+    priv loaded: bool = false
+    priv queue: Vec<Op> = [.Load]
+    priv in_flight: bool = false
+    priv device: str
+    priv made: u64 = 0
+}
+
+@derive(std.Json)
+priv struct Row { id: str, title: str, notes: str = "", area: str, priority: str, position: f64 = 0.0, shared: bool = false, by: str = "", whom: str = "", level: str = "" }
+
+@derive(std.Json)
+priv struct Page { items: Vec<Row>, done: Vec<Row> = [], trash: Vec<Row> = [], cleared_today: u64, account: str = "", others: Vec<Member> = [] }
+
+@derive(std.Json)
+priv struct Refusal { error: str }
+
+@derive(std.Json)
+priv struct Patch { title: Option<str>, was_title: Option<str> = .None, notes: Option<str> = .None, was_notes: Option<str> = .None, area: Option<str>, priority: Option<str>, position: Option<f64>, state: Option<str>, shared: Option<bool> = .None, whom: Option<str> = .None, level: Option<str> = .None }
+
+/// One waiting change as the app keeps it between runs: a whole item to add, the fields to set, or a delete for good.
+@derive(std.Json)
+priv struct Kept { id: str, add: Option<Row>, set: Option<Patch>, purge: bool = false }
+
+@derive(std.Json)
+priv struct Unsent { waiting: Vec<Kept>, stuck: Vec<Row> = [], account: str = "" }
+
+/// How the first version kept its changes. A blank title means the item was done.
+@derive(std.Json)
+priv struct OldUnsent { changes: Vec<Row> }
+
+/// The space between two neighbours at the end of the list.
+priv const STEP: f64 = 1000.0
+
+pub fn areas() -> [Area; 6] { [.Do, .Buy, .Routine, .Dont, .Idea, .Journal] }
+
+pub fn priorities() -> [Priority; 4] { [.Open, .Low, .Medium, .High] }
+
+pub fn levels() -> [Level; 4] { [.Unset, .Easy, .Normal, .Hard] }
+
+pub fn Level.wire(level: Level) -> str {
+    match level { .Unset => "", .Easy => "easy", .Normal => "normal", .Hard => "hard" }
+}
+
+/// A level this version does not know reads as none, so its item still shows.
+pub fn Level.from_wire(text: str) -> Level {
+    for level in levels() { if level.wire() == text { return level } }
+    .Unset
+}
+
+pub fn Area.wire(a: Area) -> str {
+    match a { .Do => "do", .Buy => "buy", .Routine => "routine", .Dont => "dont", .Idea => "idea", .Journal => "journal" }
+}
+
+pub fn Priority.wire(p: Priority) -> str {
+    match p { .Open => "open", .Low => "low", .Medium => "medium", .High => "high" }
+}
+
+pub fn State.wire(state: State) -> str {
+    match state { .Open => "open", .Done => "done", .Deleted => "deleted" }
+}
+
+pub fn State.from_wire(text: str) -> Option<State> {
+    let all: [State; 3] = [.Open, .Done, .Deleted]
+    for state in all { if state.wire() == text { return .Some(state) } }
+    .None
+}
+
+pub fn Area.from_wire(text: str) -> Option<Area> {
+    for a in areas() { if a.wire() == text { return .Some(a) } }
+    .None
+}
+
+pub fn Priority.from_wire(text: str) -> Option<Priority> {
+    for p in priorities() { if p.wire() == text { return .Some(p) } }
+    .None
+}
+
+/// `device` makes ids unique across devices. Each run of an app passes a new random one.
+pub fn Store.open(device: str) -> Store { Store { device: device.clone() } }
+
+/// The longest title, in bytes. The server takes 500 characters, which is never fewer.
+pub const MAX_TITLE: u64 = 500
+
+/// The longest notes, in bytes. The server takes 10000 characters, which is never fewer.
+pub const MAX_NOTES: u64 = 10000
+
+/// The title as it is saved, or `.None` for a blank one or one that is too long, which also sets the notice.
+priv fn Store.title(mut s: Store, title: str) -> Option<str> {
+    let text = title.trim()
+    if text.len() > MAX_TITLE {
+        s.notice = "That is too long for one item. Keep it under $MAX_TITLE characters."
+        return .None
+    }
+    if text.is_empty() { .None } else { .Some(move text) }
+}
+
+/// Whether the notes fit in one item. Sets the notice when they don't.
+priv fn Store.fits(mut s: Store, notes: str) -> bool {
+    if notes.len() <= MAX_NOTES { return true }
+    s.notice = "These notes are too long for one item. Keep them under $MAX_NOTES characters."
+    false
+}
+
+pub fn Store.add(mut s: Store, title: str, area: Area, priority: Priority) -> bool { s.add_with(title, "", area, priority) }
+
+/// Adds a private item to the end of the list at once and queues it. Returns `false` for a blank title, or words that are too long.
+pub fn Store.add_with(mut s: Store, title: str, notes: str, area: Area, priority: Priority) -> bool {
+    s.add_new(Item { id: "", title: title.clone(), notes: notes.clone(), area, priority, position: 0.0 })
+}
+
+/// `add_with` for an item that also has a level, or that the family sees. The id and the place of `words` are not used.
+pub fn Store.add_new(mut s: Store, words: Item) -> bool {
+    let .Some(text) = s.title(words.title) else { return false }
+    if !s.fits(words.notes) { return false }
+    s.made += 1
+    let position = if s.loaded { end_of(s.items) } else { 0.0 }
+    let item = Item { id: "${s.device}-${s.made}", title: move text, notes: words.notes.trim(), area: words.area, priority: words.priority, level: words.level, position, shared: words.shared, whom: if words.shared { words.whom.clone() } else { "" } }
+    insert(mut s.items, item.clone())
+    s.edition += 1
+    s.push_op(.Add(move item))
+    true
+}
+
+/// Rewrites an open item. An item that changes area goes to the end of its new one.
+/// Returns `false` for a blank title, or words that are too long.
+pub fn Store.edit(mut s: Store, id: str, title: str, notes: str, area: Area, priority: Priority) -> bool {
+    let .Some(text) = s.title(title) else { return false }
+    if !s.fits(notes) { return false }
+    let .Some(old) = s.find(id) else { return true }
+    let change = Change { id: id.clone() }
+    if old.title != text {
+        change.title = .Some(move text)
+        change.was_title = .Some(old.title.clone())
+    }
+    if old.notes != notes.trim() {
+        change.notes = .Some(notes.trim())
+        change.was_notes = .Some(old.notes.clone())
+    }
+    if old.priority != priority { change.priority = .Some(priority) }
+    if old.area != area {
+        change.area = .Some(area)
+        if s.loaded { change.position = .Some(end_of(s.items)) }
+    }
+    if !change.has_words() && change.priority is .None && change.area is .None { return true }
+    s.set(move change)
+    true
+}
+
+/// Shows an open item to the family, or makes it private again. Only the person who added it can.
+pub fn Store.share(mut s: Store, id: str, shared: bool) {
+    let .Some(item) = s.find(id) else { return }
+    if item.shared == shared || !item.by.is_empty() { return }
+    s.set(Change { id: id.clone(), shared: .Some(shared) })
+}
+
+/// The id of the item that was added last.
+pub fn Store.last_id(s: Store) -> str { "${s.device}-${s.made}" }
+
+pub fn Store.weigh(mut s: Store, id: str, level: Level) {
+    let .Some(item) = s.find(id) else { return }
+    if item.level != level { s.set(Change { id: id.clone(), level: .Some(level) }) }
+}
+
+/// Says who a shared item is for. An empty `whom` means everyone in the family.
+pub fn Store.assign(mut s: Store, id: str, whom: str) {
+    let .Some(item) = s.find(id) else { return }
+    if !item.shared || item.whom == whom { return }
+    s.set(Change { id: id.clone(), whom: .Some(whom.clone()) })
+}
+
+/// The name to show for someone in the family.
+pub fn Store.name_of(s: Store, email: str) -> str {
+    if email.is_empty() || email == s.account { return "You" }
+    for other in s.others { if other.email == email { return other.name.clone() } }
+    email.clone()
+}
+
+/// Whether a person's own words are in this change, so it must never be dropped.
+priv fn Change.has_words(c: Change) -> bool { c.title is .Some(_) || c.notes is .Some(_) }
+
+/// Moves an open item into `area`: right before the item `before`, or to the end when that is `.None`.
+/// Does nothing before the first load, when the places of the other items are not known.
+pub fn Store.place(mut s: Store, id: str, area: Area, before: Option<str>) {
+    if !s.loaded { return }
+    let .Some(moved) = s.find(id) else { return }
+    let ids: Vec<str> = []
+    let places: Vec<f64> = []
+    let at: Option<u64> = .None
+    for item in s.items {
+        if item.area != area || item.id == id { continue }
+        if before is .Some(b) && b == item.id { at = .Some(ids.len()) }
+        ids.push(item.id.clone())
+        places.push(item.position)
+    }
+    let ix = match at { .Some(n) => n, .None => ids.len() }
+    let position = if ix == ids.len() {
+        end_of(s.items)
+    } else if ix == 0 {
+        places[0] - STEP
+    } else {
+        places[ix - 1] + (places[ix] - places[ix - 1]) / 2.0
+    }
+    let full = ix > 0 && ix < ids.len() && !(places[ix - 1] < position && position < places[ix])
+    if full { position = places[ix - 1] + STEP }
+    let change = Change { id: id.clone(), position: .Some(position) }
+    if moved.area != area { change.area = .Some(area) }
+    s.set(move change)
+    if !full { return }
+    let last = position
+    for n in ix..ids.len() {
+        if places[n] > last { break }
+        last += STEP
+        s.set(Change { id: ids[n].clone(), position: .Some(last) })
+    }
+}
+
+/// Clears an item from the screen at once and queues the change. An unknown id does nothing.
+pub fn Store.done(mut s: Store, id: str) { s.set(Change { id: id.clone(), state: .Some(.Done) }) }
+
+/// Brings a done or deleted item back to its old place.
+pub fn Store.reopen(mut s: Store, id: str) { s.set(Change { id: id.clone(), state: .Some(.Open) }) }
+
+/// Moves an item to the trash.
+pub fn Store.delete(mut s: Store, id: str) { s.set(Change { id: id.clone(), state: .Some(.Deleted) }) }
+
+pub fn Store.in_trash(s: Store, id: str) -> bool { index_of(s.trash, id) < s.trash.len() }
+
+/// Deletes an item of the trash for good. Does nothing when it is not there.
+pub fn Store.purge(mut s: Store, id: str) {
+    if take_item(mut s.trash, id) is .None { return }
+    s.edition += 1
+    s.push_op(.Purge(id.clone()))
+}
+
+/// The open item with this id.
+pub fn Store.find(s: Store, id: str) -> Option<Item> {
+    for item in s.items { if item.id == id { return .Some(item.clone()) } }
+    .None
+}
+
+priv fn Store.set(mut s: Store, move change: Change) {
+    if s.show_change(change) { s.push_op(.Set(move change)) }
+}
+
+/// Applies a change to the lists on screen. Returns `false` when no list holds the item.
+priv fn Store.show_change(mut s: Store, change: Change) -> bool {
+    s.edition += 1
+    let from: State = .Open
+    let item = match take_item(mut s.items, change.id) {
+        .Some(found) => found
+        .None => {
+            let ix = index_of(s.done, change.id)
+            match take_item(mut s.done, change.id) {
+                .Some(found) => {
+                    from = .Done
+                    if ix < s.cleared { s.cleared -= 1 }
+                    found
+                }
+                .None => {
+                    let .Some(found) = take_item(mut s.trash, change.id) else { return false }
+                    from = .Deleted
+                    found
+                }
+            }
+        }
+    }
+    if change.title is .Some(title) { item.title = title.clone() }
+    if change.notes is .Some(notes) { item.notes = notes.clone() }
+    if change.area is .Some(area) { item.area = area }
+    if change.priority is .Some(priority) { item.priority = priority }
+    if change.level is .Some(level) { item.level = level }
+    if change.position is .Some(position) { item.position = position }
+    if change.shared is .Some(shared) { item.shared = shared; if !shared { item.whom = "" } }
+    if change.whom is .Some(whom) && item.shared { item.whom = whom.clone() }
+    match match change.state { .Some(state) => state, .None => from } {
+        .Open => insert(mut s.items, move item)
+        .Done => {
+            let _ = (try s.done.insert(0, move item)).is_ok()
+            s.cleared += 1
+        }
+        .Deleted => { let _ = (try s.trash.insert(0, move item)).is_ok() }
+    }
+    true
+}
+
+pub fn Store.reload(mut s: Store) { s.push_op(.Load) }
+
+/// Lets the queue run again after a failed request or a new sign-in.
+pub fn Store.retry(mut s: Store) {
+    if s.status is .Offline || s.status is .SignedOut {
+        // The list is read first, so nothing is sent before the server says whose list this is.
+        if s.status is .SignedOut && !(s.queue.len() > 0 && s.queue[0] is .Load) { let _ = (try s.queue.insert(0, .Load)).is_ok() }
+        s.status = if s.queue.is_empty() { .Synced } else { .Saving }
+    }
+}
+
+/// The next request to send, or `.None` while one is in flight, nothing waits, or the queue is stopped.
+pub fn Store.next_request(mut s: Store) -> Option<Request> {
+    if s.in_flight || s.queue.is_empty() || s.status is .Offline || s.status is .SignedOut { return .None }
+    s.in_flight = true
+    match s.queue[0] {
+        .Load => .Some(Request { method: "GET", path: "/api/items", body: "" })
+        .Add(item) => .Some(Request { method: "POST", path: "/api/items", body: std.json.encode<Row>(row_of(item)) })
+        .Set(change) => .Some(Request { method: "PATCH", path: "/api/items/${change.id}", body: std.json.encode<Patch>(patch_of(change)) })
+        .Purge(id) => .Some(Request { method: "DELETE", path: "/api/items/$id", body: "" })
+    }
+}
+
+/// Whether `body` is our server's own refusal, and not a page from something between us and it.
+priv fn is_refusal(status: u16, body: str) -> bool {
+    if status < 400 || status >= 500 || status == 408 || status == 429 { return false }
+    try { let r = std.json.decode<Refusal>(body)?; !r.error.is_empty() } catch { std.json.Bad { .. } => false }
+}
+
+/// Settles the request in flight. Status 0 means the server was never reached.
+/// A change leaves the queue only on the exact answer our server gives. Any other answer keeps it and stops the queue.
+pub fn Store.reply(mut s: Store, status: u16, body: str) {
+    if !s.in_flight { return }
+    s.in_flight = false
+    if status == 401 || status == 403 { s.status = .SignedOut; return }
+    let loading = s.queue[0] is .Load
+    if loading {
+        if status != 200 { s.status = .Offline; return }
+        let page = try { std.json.decode<Page>(body)? } catch { std.json.Bad { .. } => { s.status = .Offline; return } }
+        if !s.account.is_empty() && !page.account.is_empty() && page.account != s.account && s.waiting() > 0 {
+            s.notice = "This list has unsent changes that belong to ${s.account}. Sign in with that account to send them."
+            s.status = .SignedOut
+            return
+        }
+        drop_first(mut s.queue)
+        if !page.account.is_empty() { s.account = page.account.clone() }
+        s.show(page)
+    } else if status == 204 {
+        drop_first(mut s.queue)
+    } else if is_refusal(status, body) {
+        s.refused(status)
+    } else {
+        s.status = .Offline
+        return
+    }
+    s.status = if s.queue.is_empty() { .Synced } else { .Saving }
+}
+
+/// Takes a refused change out of the queue without losing the words in it, then reads the list again.
+/// An edit of an item that changed or went away elsewhere becomes an item of its own, so both versions stay.
+priv fn Store.refused(mut s: Store, status: u16) {
+    let first = try { s.queue.remove(0)? } catch { std.NotFound { .. } => return }
+    match move first {
+        .Load => {}
+        .Add(item) => {
+            s.notice = "The server would not take \"${item.title}\". It is kept on this machine."
+            s.stuck.push(move item)
+        }
+        .Set(change) => {
+            if change.has_words() {
+                let copy = s.version_of(change)
+                if status == 409 || status == 404 {
+                    s.notice = "\"${copy.title}\" was also changed somewhere else, so both versions were kept."
+                    s.retarget(change.id, copy.id)
+                    let _ = (try s.queue.insert(0, .Add(move copy))).is_ok()
+                } else {
+                    s.notice = "The server would not take \"${copy.title}\". It is kept on this machine."
+                    s.stuck.push(move copy)
+                }
+            }
+        }
+        .Purge(_) => s.notice = "An item was put back somewhere else, so it was not deleted for good."
+    }
+    s.queue.push(.Load)
+}
+
+/// A new item with the words of a refused edit, in the place of the item it was meant for.
+priv fn Store.version_of(mut s: Store, change: Change) -> Item {
+    s.made += 1
+    let item = Item { id: "${s.device}-${s.made}", title: "Untitled", area: .Do, priority: .Open, position: end_of(s.items) }
+    stand_in(mut item, s.items, change.id)
+    stand_in(mut item, s.done, change.id)
+    stand_in(mut item, s.trash, change.id)
+    if change.title is .Some(title) { item.title = title.clone() }
+    if change.notes is .Some(notes) { item.notes = notes.clone() }
+    if change.area is .Some(area) { item.area = area }
+    if change.priority is .Some(priority) { item.priority = priority }
+    if change.position is .Some(position) { item.position = position }
+    item
+}
+
+/// Gives `item` the words, area, priority and place of the item called `id`, when this list holds it.
+priv fn stand_in(mut item: Item, items: Vec<Item>, id: str) {
+    let ix = index_of(items, id)
+    if ix == items.len() { return }
+    item.title = items[ix].title.clone()
+    item.notes = items[ix].notes.clone()
+    item.area = items[ix].area
+    item.priority = items[ix].priority
+    item.level = items[ix].level
+    item.position = items[ix].position
+}
+
+/// Points the later edits of `from` that carry words at `to`, because they were written over that version.
+priv fn Store.retarget(mut s: Store, from: str, to: str) {
+    let queue = std.mem.replace(mut s.queue, [])
+    for ix in 0..queue.len() {
+        if queue[ix] is .Set(change) && change.id == from && change.has_words() {
+            let moved = change_of(to, patch_of(change))
+            queue[ix] = .Set(move moved)
+        }
+    }
+    s.queue = move queue
+}
+
+/// Sends the words the server refused once more, as new items.
+pub fn Store.resend(mut s: Store) {
+    let stuck = std.mem.replace(mut s.stuck, [])
+    for item in stuck { let _ = s.add_new(item) }
+}
+
+/// The lists as text, so the next run can show them before the server answers. Empty before the first load.
+pub fn Store.page(s: Store) -> str {
+    if !s.loaded { return "" }
+    let items: Vec<Row> = []
+    for item in s.items { items.push(row_of(item)) }
+    let done: Vec<Row> = []
+    for item in s.done { done.push(row_of(item)) }
+    let trash: Vec<Row> = []
+    for item in s.trash { trash.push(row_of(item)) }
+    std.json.encode<Page>(Page { items: move items, done: move done, trash: move trash, cleared_today: s.cleared, account: s.account.clone(), others: s.others.clone() })
+}
+
+/// Shows the lists `page` wrote in an earlier run until the first load. `today` says whether that was today.
+/// Returns `false` and changes nothing when the text is not a page.
+pub fn Store.show_page(mut s: Store, text: str, today: bool) -> bool {
+    if s.loaded { return true }
+    let page = try { std.json.decode<Page>(text)? } catch { std.json.Bad { .. } => return false }
+    if s.account.is_empty() { s.account = page.account.clone() }
+    if page.account != s.account { return true }
+    s.show(page)
+    if !today { s.cleared = 0 }
+    true
+}
+
+/// Empties the store for a log out. The device name and the count of ids stay, so no id is used twice.
+pub fn Store.forget(mut s: Store) {
+    let made = s.made
+    let edition = s.edition + 1
+    s = Store { device: s.device.clone(), made, edition, status: .SignedOut }
+}
+
+pub fn Store.waiting(s: Store) -> u64 {
+    let n: u64 = 0
+    for op in s.queue { if !(op is .Load) { n += 1 } }
+    n
+}
+
+/// The changes the server has not confirmed, as text to keep until the next run. Empty when nothing waits.
+pub fn Store.unsent(s: Store) -> str {
+    let waiting: Vec<Kept> = []
+    for op in s.queue {
+        match op {
+            .Load => {}
+            .Add(item) => waiting.push(Kept { id: item.id.clone(), add: .Some(row_of(item)), set: .None })
+            .Set(change) => waiting.push(Kept { id: change.id.clone(), add: .None, set: .Some(patch_of(change)) })
+            .Purge(id) => waiting.push(Kept { id: id.clone(), add: .None, set: .None, purge: true })
+        }
+    }
+    if waiting.is_empty() && s.stuck.is_empty() { return "" }
+    let stuck: Vec<Row> = []
+    for item in s.stuck { stuck.push(row_of(item)) }
+    std.json.encode<Unsent>(Unsent { waiting: move waiting, stuck: move stuck, account: s.account.clone() })
+}
+
+/// Queues the changes of an earlier run again. Sending one twice is safe, because each sets whole values.
+/// Returns `false` and changes nothing when the text is not what `unsent` wrote.
+pub fn Store.restore(mut s: Store, text: str) -> bool {
+    let kept = try { std.json.decode<Unsent>(text)? } catch { std.json.Bad { .. } => return s.restore_old(text) }
+    if s.account.is_empty() { s.account = kept.account.clone() }
+    for row in kept.stuck { if item_of(row) is .Some(item) { s.stuck.push(item.clone()) } }
+    for k in kept.waiting {
+        if k.add is .Some(row) { s.restore_add(row) }
+        if k.set is .Some(patch) { s.restore_set(change_of(k.id, patch)) }
+        if k.purge { let _ = take_item(mut s.trash, k.id); s.push_op(.Purge(k.id.clone())) }
+    }
+    true
+}
+
+priv fn Store.restore_old(mut s: Store, text: str) -> bool {
+    let kept = try { std.json.decode<OldUnsent>(text)? } catch { std.json.Bad { .. } => return false }
+    for row in kept.changes {
+        if row.title.is_empty() {
+            s.restore_set(Change { id: row.id.clone(), state: .Some(.Done) })
+        } else {
+            s.restore_add(row)
+        }
+    }
+    true
+}
+
+/// Whether any list holds the item.
+priv fn Store.knows(s: Store, id: str) -> bool {
+    index_of(s.items, id) < s.items.len() || index_of(s.done, id) < s.done.len() || s.in_trash(id)
+}
+
+priv fn Store.restore_add(mut s: Store, row: Row) {
+    let .Some(item) = item_of(row) else { return }
+    if !s.knows(item.id) { insert(mut s.items, item.clone()) }
+    s.push_op(.Add(move item))
+}
+
+priv fn Store.restore_set(mut s: Store, move change: Change) {
+    let _ = s.show_change(change)
+    s.push_op(.Set(move change))
+}
+
+priv fn Store.push_op(mut s: Store, move op: Op) {
+    s.queue.push(move op)
+    if s.status is .Synced { s.status = .Saving }
+}
+
+/// Replaces the lists with the server's, then applies the changes still in the queue on top.
+priv fn Store.show(mut s: Store, page: Page) {
+    s.edition += 1
+    s.loaded = true
+    s.items = items_of(page.items)
+    s.done = items_of(page.done)
+    s.trash = items_of(page.trash)
+    s.cleared = page.cleared_today
+    s.others = page.others.clone()
+    let queue = std.mem.replace(mut s.queue, [])
+    for ix in 0..queue.len() {
+        match queue[ix] {
+            .Load => {}
+            .Add(item) => {
+                if s.knows(item.id) { continue }
+                let placed = item.clone()
+                if placed.position == 0.0 { placed.position = end_of(s.items) }
+                insert(mut s.items, placed.clone())
+                queue[ix] = .Add(move placed)
+            }
+            .Set(change) => { let _ = s.show_change(change) }
+            .Purge(id) => { let _ = take_item(mut s.trash, id) }
+        }
+    }
+    s.queue = move queue
+}
+
+priv fn row_of(item: Item) -> Row {
+    Row { id: item.id.clone(), title: item.title.clone(), notes: item.notes.clone(), area: item.area.wire(), priority: item.priority.wire(), position: item.position, shared: item.shared, by: item.by.clone(), whom: item.whom.clone(), level: item.level.wire() }
+}
+
+priv fn item_of(row: Row) -> Option<Item> {
+    let .Some(area) = Area.from_wire(row.area) else { return .None }
+    let .Some(priority) = Priority.from_wire(row.priority) else { return .None }
+    .Some(Item { id: row.id.clone(), title: row.title.clone(), notes: row.notes.clone(), area, priority, position: row.position, shared: row.shared, by: row.by.clone(), whom: row.whom.clone(), level: Level.from_wire(row.level) })
+}
+
+priv fn items_of(rows: Vec<Row>) -> Vec<Item> {
+    let items: Vec<Item> = []
+    for row in rows { if item_of(row) is .Some(item) { items.push(item.clone()) } }
+    items
+}
+
+priv fn patch_of(change: Change) -> Patch {
+    Patch {
+        title: match change.title { .Some(title) => .Some(title.clone()), .None => .None }
+        was_title: match change.was_title { .Some(title) => .Some(title.clone()), .None => .None }
+        notes: match change.notes { .Some(notes) => .Some(notes.clone()), .None => .None }
+        was_notes: match change.was_notes { .Some(notes) => .Some(notes.clone()), .None => .None }
+        area: match change.area { .Some(area) => .Some(area.wire()), .None => .None }
+        priority: match change.priority { .Some(priority) => .Some(priority.wire()), .None => .None }
+        position: change.position
+        state: match change.state { .Some(state) => .Some(state.wire()), .None => .None }
+        shared: change.shared
+        whom: match change.whom { .Some(whom) => .Some(whom.clone()), .None => .None }
+        level: match change.level { .Some(level) => .Some(level.wire()), .None => .None }
+    }
+}
+
+priv fn change_of(id: str, patch: Patch) -> Change {
+    Change {
+        id: id.clone()
+        title: match patch.title { .Some(title) => .Some(title.clone()), .None => .None }
+        was_title: match patch.was_title { .Some(title) => .Some(title.clone()), .None => .None }
+        notes: match patch.notes { .Some(notes) => .Some(notes.clone()), .None => .None }
+        was_notes: match patch.was_notes { .Some(notes) => .Some(notes.clone()), .None => .None }
+        area: match patch.area { .Some(area) => Area.from_wire(area), .None => .None }
+        priority: match patch.priority { .Some(priority) => Priority.from_wire(priority), .None => .None }
+        position: patch.position
+        state: match patch.state { .Some(state) => State.from_wire(state), .None => .None }
+        shared: patch.shared
+        whom: match patch.whom { .Some(whom) => .Some(whom.clone()), .None => .None }
+        level: match patch.level { .Some(level) => .Some(Level.from_wire(level)), .None => .None }
+    }
+}
+
+/// The place after every item in the list.
+priv fn end_of(items: Vec<Item>) -> f64 {
+    let last: f64 = 0.0
+    for item in items { if item.position > last { last = item.position } }
+    last + STEP
+}
+
+/// Puts an item where its position belongs, after the ones that share it.
+priv fn insert(mut items: Vec<Item>, move item: Item) {
+    let at = items.len()
+    while at > 0 && items[at - 1].position > item.position { at -= 1 }
+    let _ = (try items.insert(at, move item)).is_ok()
+}
+
+/// Where the item with this id is, or the length of the list when it is not there.
+priv fn index_of(items: Vec<Item>, id: str) -> u64 {
+    for ix in 0..items.len() { if items[ix].id == id { return ix } }
+    items.len()
+}
+
+priv fn take_item(mut items: Vec<Item>, id: str) -> Option<Item> {
+    let ix = index_of(items, id)
+    if ix == items.len() { return .None }
+    try { .Some(items.remove(ix)?) } catch { std.NotFound { .. } => .None }
+}
+
+priv fn drop_first(mut queue: Vec<Op>) { let _ = (try queue.remove(0)).is_ok() }
